@@ -1,0 +1,11 @@
+#version 450
+layout(local_size_x=8, local_size_y=8) in;
+layout(set=0, binding=0) uniform sampler2D source_image;
+layout(set=0, binding=1, rgba8) uniform writeonly image2D result_image;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(result_image);
+    if (any(greaterThanEqual(p, size))) return;
+    vec2 uv = (vec2(p) + vec2(0.5)) / vec2(size);
+    imageStore(result_image, p, textureLod(source_image, uv, 0.0));
+}

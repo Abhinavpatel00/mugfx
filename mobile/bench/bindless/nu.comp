@@ -1,0 +1,41 @@
+#version 450
+// Bindless, non-uniform index: the descriptor element varies per invocation and
+// per iteration. This is the path the header warns about: the descriptor fetch
+// is a dependent load that must complete before the texture fetch can issue.
+//
+// `count` must be a power of two: the index uses a mask, not an integer modulo
+// (Mali has no hardware integer divide; a `%` inside the loop would measure the
+// divide, not the descriptor).
+#extension GL_EXT_nonuniform_qualifier : enable
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform texture2D textures[];
+layout(set = 1, binding = 0) uniform sampler   samplers[];
+layout(set = 3, binding = 0) buffer Out { uint values[]; };
+
+layout(push_constant) uniform PC {
+    uint iters;
+    uint seed;
+    uint count;
+    uint sampler_index;
+    uint width;
+    uint height;
+} pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (uint(p.x) >= pc.width || uint(p.y) >= pc.height) return;
+
+    vec2 base = (vec2(p) + 0.5) / vec2(pc.width, pc.height);
+    uint h = pc.seed ^ (uint(p.x) * 1973u) ^ (uint(p.y) * 9277u);
+    vec4 acc = vec4(0.0);
+
+    for (uint i = 0u; i < pc.iters; ++i) {
+        h = h * 1664525u + 1013904223u;
+        uint idx = 1u + ((h >> 20) & (pc.count - 1u));
+        vec2 uv = fract(base + vec2(float(h & 1023u), float((h >> 10) & 1023u)) * (1.0 / 1024.0));
+        acc += textureLod(sampler2D(textures[nonuniformEXT(idx)], samplers[pc.sampler_index]), uv, 0.0);
+    }
+
+    values[uint(p.y) * pc.width + uint(p.x)] = floatBitsToUint(acc.x + acc.y + acc.z + acc.w);
+}

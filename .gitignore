@@ -1,0 +1,24 @@
+# Android SDK / AVD cache (user-local tooling, not source)
+.android/
+
+# Build products
+desktop/build/
+desktop/a.out
+desktop/toon
+desktop/toon_shot.png
+desktop/tests/smoke.png
+mobile/*.o
+mobile/*.a
+mobile/pc_test
+mobile/smoke
+
+# Mobile scratch / research working files
+mobile/.freebuff/
+mobile/.scratch/
+
+# Mesa is a separate upstream project with its own git; keep it out of this repo.
+mesa/
+
+# Editors
+.*.sw[a-z]
+*~

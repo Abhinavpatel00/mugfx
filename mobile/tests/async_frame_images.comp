@@ -1,0 +1,6 @@
+#version 450
+layout(local_size_x=1,local_size_y=1) in;
+layout(set=0,binding=0) uniform texture2D input_tex;
+layout(set=1,binding=0) uniform sampler input_sampler;
+layout(set=2,binding=0,rgba8) uniform writeonly image2D output_img;
+void main(){ ivec2 p=ivec2(gl_GlobalInvocationID.xy); vec4 v=texelFetch(sampler2D(input_tex,input_sampler),p,0); imageStore(output_img,p,v); }

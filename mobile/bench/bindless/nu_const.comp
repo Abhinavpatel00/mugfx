@@ -1,0 +1,39 @@
+#version 450
+// Bindless control: the sampled-image array is runtime-sized, but the index is
+// a compile-time constant. This isolates the cost of declaring/binding a
+// runtime descriptor array from the cost of a dynamic index.
+#extension GL_EXT_nonuniform_qualifier : enable
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform texture2D textures[];
+layout(set = 1, binding = 0) uniform sampler   samplers[];
+layout(set = 3, binding = 0) buffer Out { uint values[]; };
+
+layout(push_constant) uniform PC {
+    uint iters;
+    uint seed;
+    uint count;
+    uint sampler_index;
+    uint width;
+    uint height;
+} pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (uint(p.x) >= pc.width || uint(p.y) >= pc.height) return;
+
+    vec2 base = (vec2(p) + 0.5) / vec2(pc.width, pc.height);
+    uint h = pc.seed ^ (uint(p.x) * 1973u) ^ (uint(p.y) * 9277u);
+    vec4 acc = vec4(0.0);
+
+    // Constant index: the descriptor is known at pipeline creation time.
+    uint idx = 1u;
+
+    for (uint i = 0u; i < pc.iters; ++i) {
+        h = h * 1664525u + 1013904223u;
+        vec2 uv = fract(base + vec2(float(h & 1023u), float((h >> 10) & 1023u)) * (1.0 / 1024.0));
+        acc += textureLod(sampler2D(textures[idx], samplers[pc.sampler_index]), uv, 0.0);
+    }
+
+    values[uint(p.y) * pc.width + uint(p.x)] = floatBitsToUint(acc.x + acc.y + acc.z + acc.w);
+}

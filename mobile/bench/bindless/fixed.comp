@@ -1,0 +1,35 @@
+#version 450
+// Baseline: one statically bound sampled image (set 0, binding 0, element 0).
+// The descriptor is part of the pipeline state, so the texture fetch can issue
+// as soon as the UV is ready.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform texture2D tex;
+layout(set = 1, binding = 0) uniform sampler   samp;
+layout(set = 3, binding = 0) buffer Out { uint values[]; };
+
+layout(push_constant) uniform PC {
+    uint iters;
+    uint seed;
+    uint count;         // unused here, keeps the three shaders' PC identical
+    uint sampler_index; // unused here
+    uint width;
+    uint height;
+} pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (uint(p.x) >= pc.width || uint(p.y) >= pc.height) return;
+
+    vec2 base = (vec2(p) + 0.5) / vec2(pc.width, pc.height);
+    uint h = pc.seed ^ (uint(p.x) * 1973u) ^ (uint(p.y) * 9277u);
+    vec4 acc = vec4(0.0);
+
+    for (uint i = 0u; i < pc.iters; ++i) {
+        h = h * 1664525u + 1013904223u;
+        vec2 uv = fract(base + vec2(float(h & 1023u), float((h >> 10) & 1023u)) * (1.0 / 1024.0));
+        acc += textureLod(sampler2D(tex, samp), uv, 0.0);
+    }
+
+    values[uint(p.y) * pc.width + uint(p.x)] = floatBitsToUint(acc.x + acc.y + acc.z + acc.w);
+}

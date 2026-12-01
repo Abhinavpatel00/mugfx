@@ -1,0 +1,430 @@
+{
+  "timestamp_utc": "2026-11-29T19:17:50.329657+00:00",
+  "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+  "vulkan_api_version_raw": 4206592,
+  "os": "Linux-6.1.189+-x86_64-with-glibc2.41",
+  "machine": "x86_64",
+  "cpu": "Intel(R) Xeon(R) Processor @ 2.60GHz",
+  "python": "3.13.18",
+  "source_sha256": {
+    "vk_mobile.c": "c94759ae510cd264c307dbba47ff1dd368cc36001ab53e3bf3bef2168687f79e",
+    "vk_mobile.h": "e035050a882263b3a326c3ee1b283c44fe29deb2fabea7ed6751a755f559d35f",
+    "bench/split_telemetry/bench.c": "6a58b0b4251b4507cac8755ba8600858a6cef78b381761eb1aed802ba1c82514",
+    "bench/split_telemetry/run.py": "c1c3234b0b47601fda6e64df0afbffe5ad71b91c3ff978b628ff366f63208c4a"
+  },
+  "compiler": "cc (Debian 14.2.0-19) 14.2.0",
+  "shader_compiler": "Glslang Version: 11:15.2.0",
+  "flags": [
+    "-std=c11",
+    "-O2",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-I.",
+    "-I../desktop/external/vulkan/include",
+    "-I../desktop/external/mu_lib"
+  ],
+  "icd_env": "/usr/share/vulkan/icd.d/lvp_icd.json",
+  "driver_files_env": null,
+  "iterations": 2000,
+  "warmup": 200,
+  "repeats": 11,
+  "validation_smoke": "both variants passed",
+  "notes": "Single calling thread CPU and elapsed wall time; headless synchronous 8x8 passes; validation disabled for timed runs. GPU/driver work, blocking and scheduling affect results. Not Android performance.",
+  "summary": {
+    "plain": {
+      "enabled_median_cpu_ns_per_pass": 27090.551,
+      "control_median_cpu_ns_per_pass": 27072.1225,
+      "paired_cpu_delta_percent_median": 1.123849626390716,
+      "paired_cpu_delta_percent_min": -6.678325193104473,
+      "paired_cpu_delta_percent_max": 133.409307964436,
+      "enabled_median_wall_ns_per_pass": 161667.428,
+      "control_median_wall_ns_per_pass": 169429.533
+    },
+    "split": {
+      "enabled_median_cpu_ns_per_pass": 52920.9135,
+      "control_median_cpu_ns_per_pass": 51730.1055,
+      "paired_cpu_delta_percent_median": 2.044905715881229,
+      "paired_cpu_delta_percent_min": -20.39294446854274,
+      "paired_cpu_delta_percent_max": 21.446005808781333,
+      "enabled_median_wall_ns_per_pass": 264418.0945,
+      "control_median_wall_ns_per_pass": 264497.6935
+    }
+  },
+  "pairs": [
+    {
+      "order": [
+        "control",
+        "enabled"
+      ],
+      "control": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "plain": {
+          "cpu_ns": 20162432,
+          "wall_ns": 137132055,
+          "split_count": 0
+        },
+        "split": {
+          "cpu_ns": 82230347,
+          "wall_ns": 424232031,
+          "split_count": 0
+        }
+      },
+      "enabled": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "plain": {
+          "cpu_ns": 47060993,
+          "wall_ns": 294981347,
+          "split_count": 0
+        },
+        "split": {
+          "cpu_ns": 65461158,
+          "wall_ns": 319382100,
+          "split_count": 2200
+        }
+      }
+    },
+    {
+      "order": [
+        "enabled",
+        "control"
+      ],
+      "enabled": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "plain": {
+          "cpu_ns": 47700432,
+          "wall_ns": 315055239,
+          "split_count": 0
+        },
+        "split": {
+          "cpu_ns": 84177946,
+          "wall_ns": 429251676,
+          "split_count": 2200
+        }
+      },
+      "control": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "plain": {
+          "cpu_ns": 45569758,
+          "wall_ns": 305550695,
+          "split_count": 0
+        },
+        "split": {
+          "cpu_ns": 82543352,
+          "wall_ns": 441544636,
+          "split_count": 0
+        }
+      }
+    },
+    {
+      "order": [
+        "control",
+        "enabled"
+      ],
+      "control": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "plain": {
+          "cpu_ns": 45393690,
+          "wall_ns": 306813947,
+          "split_count": 0
+        },
+        "split": {
+          "cpu_ns": 82352105,
+          "wall_ns": 454601651,
+          "split_count": 0
+        }
+      },
+      "enabled": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "plain": {
+          "cpu_ns": 48101268,
+          "wall_ns": 320461122,
+          "split_count": 0
+        },
+        "split": {
+          "cpu_ns": 83585203,
+          "wall_ns": 460421039,
+          "split_count": 2200
+        }
+      }
+    },
+    {
+      "order": [
+        "enabled",
+        "control"
+      ],
+      "enabled": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "plain": {
+          "cpu_ns": 47243857,
+          "wall_ns": 307761620,
+          "split_count": 0
+        },
+        "split": {
+          "cpu_ns": 85349387,
+          "wall_ns": 442881704,
+          "split_count": 2200
+        }
+      },
+      "control": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "plain": {
+          "cpu_ns": 46035770,
+          "wall_ns": 324198131,
+          "split_count": 0
+        },
+        "split": {
+          "cpu_ns": 89455975,
+          "wall_ns": 466224983,
+          "split_count": 0
+        }
+      }
+    },
+    {
+      "order": [
+        "control",
+        "enabled"
+      ],
+      "control": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "plain": {
+          "cpu_ns": 50386585,
+          "wall_ns": 331697379,
+          "split_count": 0
+        },
+        "split": {
+          "cpu_ns": 83977339,
+          "wall_ns": 437038338,
+          "split_count": 0
+        }
+      },
+      "enabled": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "plain": {
+          "cpu_ns": 47021605,
+          "wall_ns": 304061418,
+          "split_count": 0
+        },
+        "split": {
+          "cpu_ns": 101987124,
+          "wall_ns": 528836189,
+          "split_count": 2200
+        }
+      }
+    },
+    {
+      "order": [
+        "enabled",
+        "control"
+      ],
+      "enabled": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "plain": {
+          "cpu_ns": 58339785,
+          "wall_ns": 360318278,
+          "split_count": 0
+        },
+        "split": {
+          "cpu_ns": 105841827,
+          "wall_ns": 526704252,
+          "split_count": 2200
+        }
+      },
+      "control": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "plain": {
+          "cpu_ns": 58893097,
+          "wall_ns": 363438024,
+          "split_count": 0
+        },
+        "split": {
+          "cpu_ns": 103460211,
+          "wall_ns": 529619004,
+          "split_count": 0
+        }
+      }
+    },
+    {
+      "order": [
+        "control",
+        "enabled"
+      ],
+      "control": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "plain": {
+          "cpu_ns": 58592359,
+          "wall_ns": 353846143,
+          "split_count": 0
+        },
+        "split": {
+          "cpu_ns": 106169736,
+          "wall_ns": 541499230,
+          "split_count": 0
+        }
+      },
+      "enabled": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "plain": {
+          "cpu_ns": 58331131,
+          "wall_ns": 350355591,
+          "split_count": 0
+        },
+        "split": {
+          "cpu_ns": 108340807,
+          "wall_ns": 543781708,
+          "split_count": 2200
+        }
+      }
+    },
+    {
+      "order": [
+        "enabled",
+        "control"
+      ],
+      "enabled": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "plain": {
+          "cpu_ns": 58609134,
+          "wall_ns": 366250020,
+          "split_count": 0
+        },
+        "split": {
+          "cpu_ns": 109485583,
+          "wall_ns": 557008012,
+          "split_count": 2200
+        }
+      },
+      "control": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "plain": {
+          "cpu_ns": 58684721,
+          "wall_ns": 369164355,
+          "split_count": 0
+        },
+        "split": {
+          "cpu_ns": 107038260,
+          "wall_ns": 541400995,
+          "split_count": 0
+        }
+      }
+    },
+    {
+      "order": [
+        "control",
+        "enabled"
+      ],
+      "control": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "plain": {
+          "cpu_ns": 54144245,
+          "wall_ns": 348671607,
+          "split_count": 0
+        },
+        "split": {
+          "cpu_ns": 107232580,
+          "wall_ns": 546427342,
+          "split_count": 0
+        }
+      },
+      "enabled": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "plain": {
+          "cpu_ns": 56397057,
+          "wall_ns": 358230286,
+          "split_count": 0
+        },
+        "split": {
+          "cpu_ns": 111870246,
+          "wall_ns": 566122116,
+          "split_count": 2200
+        }
+      }
+    },
+    {
+      "order": [
+        "enabled",
+        "control"
+      ],
+      "enabled": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "plain": {
+          "cpu_ns": 58045028,
+          "wall_ns": 377351767,
+          "split_count": 0
+        },
+        "split": {
+          "cpu_ns": 108821753,
+          "wall_ns": 550482671,
+          "split_count": 2200
+        }
+      },
+      "control": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "plain": {
+          "cpu_ns": 57399939,
+          "wall_ns": 365593867,
+          "split_count": 0
+        },
+        "split": {
+          "cpu_ns": 104900109,
+          "wall_ns": 528995387,
+          "split_count": 0
+        }
+      }
+    },
+    {
+      "order": [
+        "control",
+        "enabled"
+      ],
+      "control": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "plain": {
+          "cpu_ns": 55109494,
+          "wall_ns": 338859066,
+          "split_count": 0
+        },
+        "split": {
+          "cpu_ns": 112295079,
+          "wall_ns": 572260731,
+          "split_count": 0
+        }
+      },
+      "enabled": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "plain": {
+          "cpu_ns": 54181102,
+          "wall_ns": 323334856,
+          "split_count": 0
+        },
+        "split": {
+          "cpu_ns": 108305990,
+          "wall_ns": 546232642,
+          "split_count": 2200
+        }
+      }
+    }
+  ]
+}

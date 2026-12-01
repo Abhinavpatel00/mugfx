@@ -1,0 +1,8 @@
+#version 450
+layout(local_size_x=64) in;
+layout(set=0, binding=0, std430) buffer Counts { uint value[]; } counts;
+layout(push_constant) uniform Limit { uint maximum; } limit;
+void main() {
+    uint i=gl_GlobalInvocationID.x;
+    if (i<limit.maximum) counts.value[i+1] = i < counts.value[0] ? 1 : 0;
+}

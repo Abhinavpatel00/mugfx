@@ -1,0 +1,560 @@
+{
+  "timestamp_utc": "2026-11-30T04:07:53.669675+00:00",
+  "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+  "api_version": 4206592,
+  "platform": "Linux-6.1.189+-x86_64-with-glibc2.41",
+  "machine": "x86_64",
+  "cpu": "Intel(R) Xeon(R) Processor @ 2.60GHz",
+  "compiler": "cc (Debian 14.2.0-19) 14.2.0",
+  "glslang": "Glslang Version: 11:15.2.0",
+  "flags": [
+    "-std=c11",
+    "-O2",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-I.",
+    "-I../desktop/external/vulkan/include",
+    "-I../desktop/external/mu_lib"
+  ],
+  "icd_env": "/usr/share/vulkan/icd.d/lvp_icd.json",
+  "driver_files_env": null,
+  "mesa_shader_cache_disable": "true",
+  "validation_smoke": "both variants passed",
+  "count": 80,
+  "repeats": 15,
+  "shader": {
+    "bytes": 1052,
+    "sha256": "93fedd29a44a86e87b3bdbfbb537fc032a8aa57de28741b9c8a62dfcd82eb469"
+  },
+  "sizes": {
+    "control": {
+      "executable_bytes": 160568,
+      "stripped_executable_bytes": 146696
+    },
+    "reflection": {
+      "executable_bytes": 228320,
+      "stripped_executable_bytes": 208176
+    }
+  },
+  "summary": {
+    "gpu_create_wall_ns": {
+      "control_median_ns": 42315456,
+      "reflection_median_ns": 41534724,
+      "paired_delta_percent_median": 1.084019309213602,
+      "paired_delta_percent_min": -9.908177806431528,
+      "paired_delta_percent_max": 27.17869055938502
+    },
+    "shader_wall_ns": {
+      "control_median_ns": 124344,
+      "reflection_median_ns": 605699,
+      "paired_delta_percent_median": 375.52022099629204,
+      "paired_delta_percent_min": 295.66979675088135,
+      "paired_delta_percent_max": 553.0826634211959
+    },
+    "shader_thread_cpu_ns": {
+      "control_median_ns": 122724,
+      "reflection_median_ns": 603314,
+      "paired_delta_percent_median": 381.0000761995073,
+      "paired_delta_percent_min": 299.3766672829561,
+      "paired_delta_percent_max": 562.2018378519291
+    },
+    "pipeline_wall_ns": {
+      "control_median_ns": 8022643,
+      "reflection_median_ns": 8193182,
+      "paired_delta_percent_median": 2.367598807525151,
+      "paired_delta_percent_min": -4.91700556582394,
+      "paired_delta_percent_max": 53.3544654142795
+    },
+    "pipeline_thread_cpu_ns": {
+      "control_median_ns": 8012771,
+      "reflection_median_ns": 8192433,
+      "paired_delta_percent_median": 2.3673747096083275,
+      "paired_delta_percent_min": -4.912604790373787,
+      "paired_delta_percent_max": 53.48690361295774
+    },
+    "startup_phases_wall_ns": {
+      "control_median_ns": 50524735,
+      "reflection_median_ns": 50331108,
+      "paired_delta_percent_median": 2.250793006849361,
+      "paired_delta_percent_min": -7.1999355368883355,
+      "paired_delta_percent_max": 21.135466919986733
+    },
+    "destroy_wall_ns": {
+      "control_median_ns": 4316417,
+      "reflection_median_ns": 4347034,
+      "paired_delta_percent_median": 2.5751454969733745,
+      "paired_delta_percent_min": -4.012731075894704,
+      "paired_delta_percent_max": 35.87769815534845
+    },
+    "destroy_thread_cpu_ns": {
+      "control_median_ns": 2873806,
+      "reflection_median_ns": 2872432,
+      "paired_delta_percent_median": 2.9585315488363184,
+      "paired_delta_percent_min": -9.490780338705152,
+      "paired_delta_percent_max": 51.96578062370254
+    }
+  },
+  "pairs": [
+    {
+      "order": [
+        "control",
+        "reflection"
+      ],
+      "control": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "gpu_create_wall_ns": 48462769,
+        "shader_wall_ns": 127069,
+        "shader_thread_cpu_ns": 125065,
+        "pipeline_wall_ns": 8321332,
+        "pipeline_thread_cpu_ns": 8320387,
+        "destroy_wall_ns": 4720247,
+        "destroy_thread_cpu_ns": 3246984,
+        "startup_phases_wall_ns": 56911170
+      },
+      "reflection": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "gpu_create_wall_ns": 46215180,
+        "shader_wall_ns": 629088,
+        "shader_thread_cpu_ns": 626164,
+        "pipeline_wall_ns": 9373367,
+        "pipeline_thread_cpu_ns": 9372297,
+        "destroy_wall_ns": 5670493,
+        "destroy_thread_cpu_ns": 3606817,
+        "startup_phases_wall_ns": 56217635
+      }
+    },
+    {
+      "order": [
+        "reflection",
+        "control"
+      ],
+      "reflection": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "gpu_create_wall_ns": 43312912,
+        "shader_wall_ns": 572323,
+        "shader_thread_cpu_ns": 570488,
+        "pipeline_wall_ns": 8396962,
+        "pipeline_thread_cpu_ns": 8396234,
+        "destroy_wall_ns": 4404607,
+        "destroy_thread_cpu_ns": 2943699,
+        "startup_phases_wall_ns": 52282197
+      },
+      "control": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "gpu_create_wall_ns": 43456713,
+        "shader_wall_ns": 124219,
+        "shader_thread_cpu_ns": 122525,
+        "pipeline_wall_ns": 8040548,
+        "pipeline_thread_cpu_ns": 8039744,
+        "destroy_wall_ns": 4126342,
+        "destroy_thread_cpu_ns": 2733666,
+        "startup_phases_wall_ns": 51621480
+      }
+    },
+    {
+      "order": [
+        "control",
+        "reflection"
+      ],
+      "control": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "gpu_create_wall_ns": 40478707,
+        "shader_wall_ns": 124344,
+        "shader_thread_cpu_ns": 122724,
+        "pipeline_wall_ns": 7932154,
+        "pipeline_thread_cpu_ns": 7931434,
+        "destroy_wall_ns": 4192516,
+        "destroy_thread_cpu_ns": 2726348,
+        "startup_phases_wall_ns": 48535205
+      },
+      "reflection": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "gpu_create_wall_ns": 40917504,
+        "shader_wall_ns": 599546,
+        "shader_thread_cpu_ns": 597034,
+        "pipeline_wall_ns": 8110582,
+        "pipeline_thread_cpu_ns": 8109859,
+        "destroy_wall_ns": 4218580,
+        "destroy_thread_cpu_ns": 2747566,
+        "startup_phases_wall_ns": 49627632
+      }
+    },
+    {
+      "order": [
+        "reflection",
+        "control"
+      ],
+      "reflection": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "gpu_create_wall_ns": 41140200,
+        "shader_wall_ns": 592312,
+        "shader_thread_cpu_ns": 590008,
+        "pipeline_wall_ns": 8371968,
+        "pipeline_thread_cpu_ns": 8371199,
+        "destroy_wall_ns": 4248665,
+        "destroy_thread_cpu_ns": 2785645,
+        "startup_phases_wall_ns": 50104480
+      },
+      "control": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "gpu_create_wall_ns": 40058653,
+        "shader_wall_ns": 147641,
+        "shader_thread_cpu_ns": 146012,
+        "pipeline_wall_ns": 8267097,
+        "pipeline_thread_cpu_ns": 8266281,
+        "destroy_wall_ns": 4179248,
+        "destroy_thread_cpu_ns": 2705599,
+        "startup_phases_wall_ns": 48473391
+      }
+    },
+    {
+      "order": [
+        "control",
+        "reflection"
+      ],
+      "control": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "gpu_create_wall_ns": 40056664,
+        "shader_wall_ns": 120935,
+        "shader_thread_cpu_ns": 119320,
+        "pipeline_wall_ns": 8001084,
+        "pipeline_thread_cpu_ns": 8000006,
+        "destroy_wall_ns": 4417194,
+        "destroy_thread_cpu_ns": 2950047,
+        "startup_phases_wall_ns": 48178683
+      },
+      "reflection": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "gpu_create_wall_ns": 40868792,
+        "shader_wall_ns": 653844,
+        "shader_thread_cpu_ns": 651947,
+        "pipeline_wall_ns": 8193182,
+        "pipeline_thread_cpu_ns": 8192433,
+        "destroy_wall_ns": 4379654,
+        "destroy_thread_cpu_ns": 2885717,
+        "startup_phases_wall_ns": 49715818
+      }
+    },
+    {
+      "order": [
+        "reflection",
+        "control"
+      ],
+      "reflection": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "gpu_create_wall_ns": 41534724,
+        "shader_wall_ns": 606988,
+        "shader_thread_cpu_ns": 604787,
+        "pipeline_wall_ns": 9862230,
+        "pipeline_thread_cpu_ns": 9861210,
+        "destroy_wall_ns": 5859829,
+        "destroy_thread_cpu_ns": 4243573,
+        "startup_phases_wall_ns": 52003942
+      },
+      "control": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "gpu_create_wall_ns": 44913103,
+        "shader_wall_ns": 121526,
+        "shader_thread_cpu_ns": 119781,
+        "pipeline_wall_ns": 7935589,
+        "pipeline_thread_cpu_ns": 7934799,
+        "destroy_wall_ns": 4312576,
+        "destroy_thread_cpu_ns": 2792453,
+        "startup_phases_wall_ns": 52970218
+      }
+    },
+    {
+      "order": [
+        "control",
+        "reflection"
+      ],
+      "control": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "gpu_create_wall_ns": 40961684,
+        "shader_wall_ns": 119693,
+        "shader_thread_cpu_ns": 117963,
+        "pipeline_wall_ns": 7973658,
+        "pipeline_thread_cpu_ns": 7972949,
+        "destroy_wall_ns": 4304855,
+        "destroy_thread_cpu_ns": 2853328,
+        "startup_phases_wall_ns": 49055035
+      },
+      "reflection": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "gpu_create_wall_ns": 41655568,
+        "shader_wall_ns": 605699,
+        "shader_thread_cpu_ns": 603314,
+        "pipeline_wall_ns": 8069841,
+        "pipeline_thread_cpu_ns": 8069063,
+        "destroy_wall_ns": 4311648,
+        "destroy_thread_cpu_ns": 2796465,
+        "startup_phases_wall_ns": 50331108
+      }
+    },
+    {
+      "order": [
+        "reflection",
+        "control"
+      ],
+      "reflection": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "gpu_create_wall_ns": 40206051,
+        "shader_wall_ns": 604075,
+        "shader_thread_cpu_ns": 601993,
+        "pipeline_wall_ns": 8089622,
+        "pipeline_thread_cpu_ns": 8088804,
+        "destroy_wall_ns": 4198276,
+        "destroy_thread_cpu_ns": 2802920,
+        "startup_phases_wall_ns": 48899748
+      },
+      "control": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "gpu_create_wall_ns": 39748898,
+        "shader_wall_ns": 129076,
+        "shader_thread_cpu_ns": 127739,
+        "pipeline_wall_ns": 7924975,
+        "pipeline_thread_cpu_ns": 7924264,
+        "destroy_wall_ns": 4034144,
+        "destroy_thread_cpu_ns": 2578633,
+        "startup_phases_wall_ns": 47802949
+      }
+    },
+    {
+      "order": [
+        "control",
+        "reflection"
+      ],
+      "control": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "gpu_create_wall_ns": 40241738,
+        "shader_wall_ns": 153457,
+        "shader_thread_cpu_ns": 151444,
+        "pipeline_wall_ns": 7871636,
+        "pipeline_thread_cpu_ns": 7870892,
+        "destroy_wall_ns": 4316417,
+        "destroy_thread_cpu_ns": 2873806,
+        "startup_phases_wall_ns": 48266831
+      },
+      "reflection": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "gpu_create_wall_ns": 41217263,
+        "shader_wall_ns": 607183,
+        "shader_thread_cpu_ns": 604832,
+        "pipeline_wall_ns": 8079690,
+        "pipeline_thread_cpu_ns": 8078979,
+        "destroy_wall_ns": 4325393,
+        "destroy_thread_cpu_ns": 2852403,
+        "startup_phases_wall_ns": 49904136
+      }
+    },
+    {
+      "order": [
+        "reflection",
+        "control"
+      ],
+      "reflection": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "gpu_create_wall_ns": 41971495,
+        "shader_wall_ns": 648858,
+        "shader_thread_cpu_ns": 646715,
+        "pipeline_wall_ns": 8057341,
+        "pipeline_thread_cpu_ns": 8056645,
+        "destroy_wall_ns": 4331720,
+        "destroy_thread_cpu_ns": 2872432,
+        "startup_phases_wall_ns": 50677694
+      },
+      "control": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "gpu_create_wall_ns": 43454975,
+        "shader_wall_ns": 163457,
+        "shader_thread_cpu_ns": 161102,
+        "pipeline_wall_ns": 8032116,
+        "pipeline_thread_cpu_ns": 8012771,
+        "destroy_wall_ns": 4508445,
+        "destroy_thread_cpu_ns": 2962647,
+        "startup_phases_wall_ns": 51650548
+      }
+    },
+    {
+      "order": [
+        "control",
+        "reflection"
+      ],
+      "control": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "gpu_create_wall_ns": 40874257,
+        "shader_wall_ns": 119433,
+        "shader_thread_cpu_ns": 118111,
+        "pipeline_wall_ns": 7957355,
+        "pipeline_thread_cpu_ns": 7956640,
+        "destroy_wall_ns": 4190637,
+        "destroy_thread_cpu_ns": 2751898,
+        "startup_phases_wall_ns": 48951045
+      },
+      "reflection": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "gpu_create_wall_ns": 41020913,
+        "shader_wall_ns": 569893,
+        "shader_thread_cpu_ns": 568114,
+        "pipeline_wall_ns": 8162244,
+        "pipeline_thread_cpu_ns": 8161574,
+        "destroy_wall_ns": 4298552,
+        "destroy_thread_cpu_ns": 2856160,
+        "startup_phases_wall_ns": 49753050
+      }
+    },
+    {
+      "order": [
+        "reflection",
+        "control"
+      ],
+      "reflection": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "gpu_create_wall_ns": 40524653,
+        "shader_wall_ns": 565633,
+        "shader_thread_cpu_ns": 564316,
+        "pipeline_wall_ns": 8212587,
+        "pipeline_thread_cpu_ns": 8211833,
+        "destroy_wall_ns": 4347034,
+        "destroy_thread_cpu_ns": 2804220,
+        "startup_phases_wall_ns": 49302873
+      },
+      "control": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "gpu_create_wall_ns": 44981500,
+        "shader_wall_ns": 123916,
+        "shader_thread_cpu_ns": 121729,
+        "pipeline_wall_ns": 8022643,
+        "pipeline_thread_cpu_ns": 8021924,
+        "destroy_wall_ns": 4528761,
+        "destroy_thread_cpu_ns": 3098270,
+        "startup_phases_wall_ns": 53128059
+      }
+    },
+    {
+      "order": [
+        "control",
+        "reflection"
+      ],
+      "control": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "gpu_create_wall_ns": 45524386,
+        "shader_wall_ns": 153888,
+        "shader_thread_cpu_ns": 151643,
+        "pipeline_wall_ns": 12537407,
+        "pipeline_thread_cpu_ns": 12536099,
+        "destroy_wall_ns": 5203734,
+        "destroy_thread_cpu_ns": 3545938,
+        "startup_phases_wall_ns": 58215681
+      },
+      "reflection": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "gpu_create_wall_ns": 57897318,
+        "shader_wall_ns": 701577,
+        "shader_thread_cpu_ns": 699016,
+        "pipeline_wall_ns": 11920942,
+        "pipeline_thread_cpu_ns": 11920250,
+        "destroy_wall_ns": 5474315,
+        "destroy_thread_cpu_ns": 3882590,
+        "startup_phases_wall_ns": 70519837
+      }
+    },
+    {
+      "order": [
+        "reflection",
+        "control"
+      ],
+      "reflection": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "gpu_create_wall_ns": 46068645,
+        "shader_wall_ns": 815648,
+        "shader_thread_cpu_ns": 812866,
+        "pipeline_wall_ns": 12403096,
+        "pipeline_thread_cpu_ns": 12401530,
+        "destroy_wall_ns": 5478837,
+        "destroy_thread_cpu_ns": 3868652,
+        "startup_phases_wall_ns": 59287389
+      },
+      "control": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "gpu_create_wall_ns": 44176549,
+        "shader_wall_ns": 124892,
+        "shader_thread_cpu_ns": 122752,
+        "pipeline_wall_ns": 8087861,
+        "pipeline_thread_cpu_ns": 8079862,
+        "destroy_wall_ns": 4588153,
+        "destroy_thread_cpu_ns": 3067175,
+        "startup_phases_wall_ns": 52389302
+      }
+    },
+    {
+      "order": [
+        "control",
+        "reflection"
+      ],
+      "control": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "gpu_create_wall_ns": 42315456,
+        "shader_wall_ns": 121631,
+        "shader_thread_cpu_ns": 119402,
+        "pipeline_wall_ns": 8087648,
+        "pipeline_thread_cpu_ns": 8086876,
+        "destroy_wall_ns": 4395157,
+        "destroy_thread_cpu_ns": 2934867,
+        "startup_phases_wall_ns": 50524735
+      },
+      "reflection": {
+        "device": "llvmpipe (LLVM 19.1.7, 256 bits)",
+        "api_version": 4206592,
+        "gpu_create_wall_ns": 41864274,
+        "shader_wall_ns": 578380,
+        "shader_thread_cpu_ns": 576160,
+        "pipeline_wall_ns": 8105905,
+        "pipeline_thread_cpu_ns": 8105195,
+        "destroy_wall_ns": 4556386,
+        "destroy_thread_cpu_ns": 3011009,
+        "startup_phases_wall_ns": 50548559
+      }
+    }
+  ],
+  "source_sha256": {
+    "vk_mobile.c": "83defbb143b86a468031391f37a2cce3cd647cf14a9706b92c5dea009d73c32f",
+    "vk_mobile.h": "c0710dc6148f611ac45b05731e1cc025bc7f20316371291fe66146edec25d6a2",
+    "tests/compute_indirect.comp": "6818d5745a5e5e217b122ac4278c3610b3df4e2f6ae2f562b6c688e7e01af2c4",
+    "external/spirv-reflect/spirv_reflect.c": "4fd6bcb6fc13d620d88fdf3324207335b62c238a55e7783baafeadd6ac52562c",
+    "external/spirv-reflect/spirv_reflect.h": "38b7fb3a91d4f8725636d01dc6e0eec4e58b5a6d12d7dbaf5ad92f8cf5f2f25b",
+    "bench/runtime_reflection/bench.c": "f85d322e43da70ed9260d5f4982d895a7460f19af48db6048ad86b0e204fa8b9",
+    "bench/runtime_reflection/run.py": "04c72b765c2ee47c7ab499cf461d0a0995aa4c274be586aef34c26d45394e71e"
+  },
+  "notes": "Duplicate one small compute shader per fresh process, in-memory input; one fresh pipeline cache per process. Pipeline compiler caching within a run is expected. Validation off when timed. Not Android or representative of all workloads."
+}

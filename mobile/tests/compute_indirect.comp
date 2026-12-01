@@ -1,0 +1,13 @@
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 3, binding = 0, std430) buffer Data { uint values[]; } data;
+layout(push_constant) uniform Params { uint mode; } params;
+void main() {
+    if (params.mode != 0) {
+        data.values[0] = params.mode;
+        data.values[1] = 1;
+        data.values[2] = 1;
+    } else {
+        atomicAdd(data.values[3], 1);
+    }
+}

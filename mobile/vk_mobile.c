@@ -4,7 +4,9 @@
 #endif
 #include "vk_mobile.h"
 
+#include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "mu/mu_vm_arena.h"
 #include "mu/mu_perf.h"
@@ -13,6 +15,9 @@
 #endif
 #ifdef VK_MOBILE_WITH_SPIRV_REFLECT
 #include "external/spirv-reflect/spirv_reflect.h"
+#endif
+#ifdef __ANDROID__
+#include <android/log.h>
 #endif
 #ifdef __ANDROID__
 #include <vulkan/vulkan_android.h>
@@ -137,6 +142,7 @@ typedef struct ImageState {
 typedef struct ImageSlot {
     VkImage image;
     VkDeviceMemory memory;
+    char name[40];
     uint32_t generation;
     uint32_t width, height, depth, layers, mips, usage;
     Format format;
@@ -330,7 +336,7 @@ struct Gpu {
     RpCacheEntry rp_cache[RP_CACHE_CAP];
     FbCacheEntry fb_cache[FB_CACHE_CAP];
     uint32_t view_cache_count, rp_cache_count, fb_cache_count;
-    char error[256];
+    char error[320];
     GpuInfo info;
     bool upload_open;
     bool multi_draw_indirect;
@@ -444,8 +450,37 @@ static void backend_free_memory(Gpu *g, VkDeviceMemory memory) {
     vkFreeMemory(g->device, memory, NULL);
 }
 
-static void fail(Gpu *g, const char *message) {
-    if (g) snprintf(g->error, sizeof g->error, "%s", message);
+static void log_failure(const char *message, const char *func, int line) {
+#ifdef __ANDROID__
+    __android_log_print(ANDROID_LOG_ERROR, "vk_mobile", "%s (%s:%d)", message, func, line);
+#else
+    fprintf(stderr, "vk_mobile: %s (%s:%d)\n", message, func, line);
+    fflush(stderr);
+#endif
+}
+
+// The message is logged where the failure happens, with its source location,
+// before any caller can overwrite gpu_error(). Build with VK_MOBILE_FAIL_FAST
+// to turn the first recorded failure into an immediate abort.
+static void fail_impl(Gpu *g, const char *func, int line, const char *fmt, ...) {
+    char message[256];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(message, sizeof message, fmt, args);
+    va_end(args);
+    log_failure(message, func, line);
+    if (g) snprintf(g->error, sizeof g->error, "%s (%s:%d)", message, func, line);
+#ifdef VK_MOBILE_FAIL_FAST
+    abort();
+#endif
+}
+#define fail(g, ...) fail_impl((g), __func__, __LINE__, __VA_ARGS__)
+
+static const char *image_label(const Gpu *g, ImageSub sub) {
+    if (!sub.image.index || sub.image.index >= IMAGE_CAPACITY) return "invalid";
+    const ImageSlot *s = &g->images[sub.image.index];
+    if (!s->image || s->generation != sub.image.gen) return "stale";
+    return s->name[0] ? s->name : "unnamed";
 }
 
 // Synchronization2 scopes used internally are lowered to Vulkan 1.1 scopes
@@ -1671,7 +1706,7 @@ ShaderId shader_load(Gpu *g, const ShaderDesc *desc) {
         shaderc_compilation_result_t compiled = ok ? shaderc_compile_into_spv(compiler, (const char *)code, (size_t)size,
             kind, desc->path, entry, options) : NULL;
         if (!compiled || shaderc_result_get_compilation_status(compiled) != shaderc_compilation_status_success) {
-            fail(g, compiled ? shaderc_result_get_error_message(compiled) : "invalid shader define or compilation failed");
+            fail(g, "%s", compiled ? shaderc_result_get_error_message(compiled) : "invalid shader define or compilation failed");
             if (compiled) shaderc_result_release(compiled);
             shaderc_compile_options_release(options); shaderc_compiler_release(compiler);
             host_arena_reset_to(&g->scratch_arena, mark); return SHADER_NONE;
@@ -1962,27 +1997,28 @@ void pipe_destroy(Gpu *g, Pipe p) {
 Pass *begin_pass(Gpu *g, const PassDesc *desc) {
     if (!g || !desc) { fail(g, "invalid pass description"); return NULL; }
     if (desc->kind == PASS_GRAPHICS) return begin_graphics_pass(g, desc);
+    const char *pass = desc->name ? desc->name : "unnamed";
     if (g->active_pass || g->upload_open || desc->kind != PASS_COMPUTE ||
         desc->color_count || desc->has_depth || desc->subpass_count || desc->view_mask || desc->image_count > MAX_IMAGE_USES ||
         desc->buffer_count > MAX_BUFFER_USES) {
-        fail(g, "unsupported compute pass"); return NULL;
+        fail(g, "pass '%s': unsupported compute pass", pass); return NULL;
     }
     PipeSlot *pipe = pipe_slot(g, desc->pipe);
-    if (!pipe || pipe->graphics) { fail(g, "invalid compute pipeline"); return NULL; }
+    if (!pipe || pipe->graphics) { fail(g, "pass '%s': invalid compute pipeline", pass); return NULL; }
     host_arena_reset_to(&g->frame_arena, 0);
     Pass *p = host_arena_push(&g->frame_arena, sizeof *p);
-    if (!p) { fail(g, "out of memory"); return NULL; }
+    if (!p) { fail(g, "pass '%s': frame arena exhausted", pass); return NULL; }
     p->gpu = g; p->pipe = desc->pipe;
     VkCommandBufferAllocateInfo alloc = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
         .commandPool = g->command_pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
     if (vkAllocateCommandBuffers(g->device, &alloc, &p->command) != VK_SUCCESS) {
-        host_arena_reset_to(&g->frame_arena, 0); fail(g, "command buffer allocation failed"); return NULL;
+        host_arena_reset_to(&g->frame_arena, 0); fail(g, "pass '%s': command buffer allocation failed", pass); return NULL;
     }
     VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                                         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     if (vkBeginCommandBuffer(p->command, &begin) != VK_SUCCESS) {
         vkFreeCommandBuffers(g->device, g->command_pool, 1, &p->command);
-        host_arena_reset_to(&g->frame_arena, 0); fail(g, "vkBeginCommandBuffer failed"); return NULL;
+        host_arena_reset_to(&g->frame_arena, 0); fail(g, "pass '%s': vkBeginCommandBuffer failed", pass); return NULL;
     }
     async_pass_dependency(g, p->command);
     if (g->pipeline_stats_pool) {
@@ -1993,7 +2029,7 @@ Pass *begin_pass(Gpu *g, const PassDesc *desc) {
         MAX_BUFFER_USES * BUFFER_SEGMENT_CAPACITY * sizeof *barriers) : NULL;
     uint32_t barrier_count = 0;
     if (desc->buffer_count && !barriers) {
-        fail(g, "frame buffer barrier arena exhausted"); vkFreeCommandBuffers(g->device, g->command_pool, 1, &p->command);
+        fail(g, "pass '%s': buffer barrier arena exhausted", pass); vkFreeCommandBuffers(g->device, g->command_pool, 1, &p->command);
         host_arena_reset_to(&g->frame_arena, 0); return NULL;
     }
     for (uint32_t i = 0; i < desc->buffer_count; ++i) {
@@ -2009,7 +2045,9 @@ Pass *begin_pass(Gpu *g, const PassDesc *desc) {
             !range_slot(g, use.range, &buffer) || !(buffer->usage & (indirect ? VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT :
                 use.kind == BUFFER_ACCESS_UNIFORM ? VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT : use.kind == BUFFER_ACCESS_SHADER ?
                 (VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) : VK_BUFFER_USAGE_STORAGE_BUFFER_BIT))) {
-            fail(g, "invalid compute buffer declaration");
+            fail(g, "pass '%s' buffer[%u]: invalid declaration {index %u, gen %u, kind %d, access %d, stages 0x%x}",
+                 pass, i, use.range.buffer.index, use.range.buffer.gen,
+                 (int)use.kind, (int)use.access, (unsigned)use.stages);
             vkFreeCommandBuffers(g->device, g->command_pool, 1, &p->command);
             host_arena_reset_to(&g->frame_arena, 0); return NULL;
         }
@@ -2019,7 +2057,8 @@ Pass *begin_pass(Gpu *g, const PassDesc *desc) {
                                     (use.kind == BUFFER_ACCESS_STORAGE && previous.kind == BUFFER_ACCESS_INDIRECT);
             if (!indirect_storage && previous.range.buffer.index == use.range.buffer.index && previous.range.buffer.gen == use.range.buffer.gen &&
                 previous.range.offset < use.range.offset + use.range.size && use.range.offset < previous.range.offset + previous.range.size) {
-                fail(g, "overlapping compute buffer declarations");
+                fail(g, "pass '%s' buffer[%u]: overlaps buffer[%u] {index %u}",
+                     pass, i, j, use.range.buffer.index);
                 vkFreeCommandBuffers(g->device, g->command_pool, 1, &p->command);
                 host_arena_reset_to(&g->frame_arena, 0); return NULL;
             }
@@ -2309,13 +2348,17 @@ static VkFormat image_format(Format f) {
 }
 static bool depth_format(Format f) { return f == FMT_D16_UNORM || f == FMT_D24S8 || f == FMT_D32F; }
 Image image_create(Gpu *g, const ImageDesc *desc) {
-    if (!g || !desc || g->active_pass || g->upload_open || image_format(desc->format) == VK_FORMAT_UNDEFINED || !desc->usage ||
+    if (!g || !desc) { fail(g, "image_create: missing description"); return IMAGE_NIL; }
+    const char *name = desc->name ? desc->name : "unnamed";
+    if (g->active_pass || g->upload_open || image_format(desc->format) == VK_FORMAT_UNDEFINED || !desc->usage ||
         (desc->usage & ~(IMG_SAMPLED | IMG_STORAGE | IMG_ATTACH | IMG_INPUT_ATTACH | IMG_XFER_SRC | IMG_XFER_DST)) ||
         (desc->transient && (desc->usage & (IMG_SAMPLED | IMG_STORAGE | IMG_XFER_SRC | IMG_XFER_DST))) ||
         (desc->transient && !(desc->usage & (IMG_ATTACH | IMG_INPUT_ATTACH))) || desc->frame_shift >= 32 ||
         (desc->format >= FMT_ETC2_RGB8_UNORM && desc->format <= FMT_EAC_RG11_UNORM && !g->texture_etc2) ||
         (desc->format >= FMT_ASTC_4x4_UNORM && desc->format <= FMT_ASTC_8x8_SRGB && !g->texture_astc)) {
-        fail(g, "invalid or unsupported image description"); return IMAGE_NIL;
+        fail(g, "image '%s': unsupported description (format %d, usage 0x%x, samples %d)",
+             name, (int)desc->format, desc->usage, (int)desc->samples);
+        return IMAGE_NIL;
     }
     uint32_t w = desc->width ? desc->width : (g->info.width >> desc->frame_shift);
     uint32_t h = desc->height ? desc->height : (g->info.height >> desc->frame_shift);
@@ -2328,13 +2371,19 @@ Image image_create(Gpu *g, const ImageDesc *desc) {
     if (!w || !h || (depth > 1 && layers != 1) ||
         (samples != SC_1 && samples != SC_2 && samples != SC_4 && samples != SC_8) ||
         (samples != SC_1 && (mips != 1 || depth != 1))) {
-        fail(g, "invalid image dimensions or sample count"); return IMAGE_NIL;
+        fail(g, "image '%s': invalid dimensions %ux%ux%u, %u layers, %u mips, samples %d",
+             name, w, h, depth, layers, mips, (int)samples);
+        return IMAGE_NIL;
     }
     uint32_t max_dimension = w > h ? w : h;
     if (depth > max_dimension) max_dimension = depth;
     uint32_t max_mips = 0;
     for (uint32_t d = max_dimension; d; d >>= 1) ++max_mips;
-    if (mips > max_mips) { fail(g, "too many image mip levels"); return IMAGE_NIL; }
+    if (mips > max_mips) {
+        fail(g, "image '%s' %ux%u: %u mip levels requested, maximum is %u",
+             name, w, h, mips, max_mips);
+        return IMAGE_NIL;
+    }
     VkImageUsageFlags usage = 0;
     if (desc->usage & IMG_SAMPLED) usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
     if (desc->usage & IMG_STORAGE) usage |= VK_IMAGE_USAGE_STORAGE_BIT;
@@ -2350,18 +2399,22 @@ Image image_create(Gpu *g, const ImageDesc *desc) {
             VK_IMAGE_TILING_OPTIMAL, usage, 0, &props) != VK_SUCCESS ||
         w > props.maxExtent.width || h > props.maxExtent.height || depth > props.maxExtent.depth ||
         mips > props.maxMipLevels || layers > props.maxArrayLayers || !(props.sampleCounts & (uint32_t)samples)) {
-        fail(g, "image format or dimensions unsupported"); return IMAGE_NIL;
+        fail(g, "image '%s': format %d not supported at %ux%u, %u mips, %u layers, samples %d",
+             name, (int)desc->format, w, h, mips, layers, (int)samples);
+        return IMAGE_NIL;
     }
     uint32_t index;
     for (index = 1; index < IMAGE_CAPACITY && g->images[index].image; ++index) {}
-    if (index == IMAGE_CAPACITY) { fail(g, "image capacity exceeded"); return IMAGE_NIL; }
+    if (index == IMAGE_CAPACITY) { fail(g, "image '%s': image capacity exceeded", name); return IMAGE_NIL; }
     VkImageCreateInfo create = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = type,
         .format = image_format(desc->format), .extent = {w, h, depth}, .mipLevels = mips,
         .arrayLayers = layers, .samples = (VkSampleCountFlagBits)samples, .tiling = VK_IMAGE_TILING_OPTIMAL,
         .usage = usage, .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED };
     ImageSlot *s = &g->images[index];
-    if (vkCreateImage(g->device, &create, NULL, &s->image) != VK_SUCCESS) {
-        fail(g, "vkCreateImage failed"); return IMAGE_NIL;
+    VkResult created = vkCreateImage(g->device, &create, NULL, &s->image);
+    if (created != VK_SUCCESS) {
+        fail(g, "image '%s' %ux%u: vkCreateImage failed (%d)", name, w, h, (int)created);
+        return IMAGE_NIL;
     }
     VkMemoryRequirements req; vkGetImageMemoryRequirements(g->device, s->image, &req);
     uint32_t memory = UINT32_MAX; int best = -1;
@@ -2373,23 +2426,27 @@ Image image_create(Gpu *g, const ImageDesc *desc) {
                     ((desc->transient && (f & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT)) ? 4 : 0);
         if (score > best) { best = score; memory = i; }
     }
-    if (memory == UINT32_MAX) { fail(g, "no image memory type"); goto bad_image; }
+    if (memory == UINT32_MAX) { fail(g, "image '%s': no compatible memory type", name); goto bad_image; }
     VkMemoryAllocateInfo alloc = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
         .allocationSize = req.size, .memoryTypeIndex = memory };
-    if (backend_allocate_memory(g, &alloc, &s->memory) != VK_SUCCESS ||
-        vkBindImageMemory(g->device, s->image, s->memory, 0) != VK_SUCCESS) {
-        fail(g, "image allocation or binding failed"); goto bad_image;
+    VkResult bound = backend_allocate_memory(g, &alloc, &s->memory);
+    if (bound == VK_SUCCESS) bound = vkBindImageMemory(g->device, s->image, s->memory, 0);
+    if (bound != VK_SUCCESS) {
+        fail(g, "image '%s': allocation or binding failed (%d)", name, (int)bound);
+        goto bad_image;
     }
     if (layers > SIZE_MAX / mips || (size_t)layers * mips > SIZE_MAX / sizeof(ImageState)) {
-        fail(g, "image state size overflow"); goto bad_image;
+        fail(g, "image '%s': state size overflow", name); goto bad_image;
     }
     size_t state_bytes = (size_t)layers * mips * sizeof(ImageState);
     if (!host_arena_create(&s->state_arena, state_bytes) ||
         !(s->states = host_arena_push(&s->state_arena, state_bytes))) {
-        fail(g, "image state arena exhausted"); goto bad_image;
+        fail(g, "image '%s': state arena exhausted (%zu bytes)", name, state_bytes);
+        goto bad_image;
     }
     s->width = w; s->height = h; s->depth = depth; s->layers = layers;
     s->mips = mips; s->usage = desc->usage; s->format = desc->format; s->samples = samples;
+    snprintf(s->name, sizeof s->name, "%s", desc->name ? desc->name : "");
     s->desc = *desc; s->desc.name = NULL; s->frame_sized = !desc->width || !desc->height;
     if (!s->generation) s->generation = 1;
     Image result = {index, s->generation};
@@ -2805,12 +2862,18 @@ int main(void) {
 // Metadata is per (mip, layer), and each command is submitted synchronously.
 static ImageSlot *transfer_image(Gpu *g, ImageSub sub, uint32_t required_usage,
                                  uint32_t *width, uint32_t *height, size_t *bytes) {
-    if (!g || !sub.image.index || sub.image.index >= IMAGE_CAPACITY) { fail(g, "invalid image"); return NULL; }
+    if (!g || !sub.image.index || sub.image.index >= IMAGE_CAPACITY) {
+        fail(g, "image transfer: invalid handle {index %u, gen %u}",
+             sub.image.index, sub.image.gen);
+        return NULL;
+    }
     ImageSlot *s = &g->images[sub.image.index];
     if (!s->image || s->generation != sub.image.gen || s->samples != SC_1 ||
         (sub.stencil_only && s->format != FMT_D24S8) || sub.mip >= s->mips || sub.layer >= s->layers ||
         sub.mip_count > 1 || sub.layer_count > 1 || !(s->usage & required_usage)) {
-        fail(g, "unsupported image transfer subresource or usage"); return NULL;
+        fail(g, "image transfer '%s' mip %u layer %u: unsupported subresource or missing usage 0x%x",
+             image_label(g, sub), sub.mip, sub.layer, required_usage);
+        return NULL;
     }
     size_t pixel_size; uint32_t block_width = 1, block_height = 1;
     switch (s->format) {
@@ -3896,13 +3959,17 @@ static bool track_attachment_layers(Pass *p, ImageSlot *image, ImageSub sub, uin
 }
 
 static Pass *begin_graphics_pass(Gpu *g, const PassDesc *d) {
+    const char *pass = d->name ? d->name : "unnamed";
     PipeSlot *pipe = pipe_slot(g, d->pipe);
     if (g->active_pass || g->upload_open || !pipe || !pipe->graphics ||
         d->subpass_count > MAX_SUBPASSES || d->image_count > MAX_IMAGE_USES || d->buffer_count > MAX_BUFFER_USES ||
         d->color_count > MAX_COLOR_ATTACHMENTS || (!d->color_count && !d->has_depth) ||
         d->width > g->properties.limits.maxFramebufferWidth || d->height > g->properties.limits.maxFramebufferHeight ||
         !d->width || !d->height) {
-        fail(g, "unsupported or incompatible graphics pass"); return NULL;
+        fail(g, "pass '%s': unsupported or incompatible graphics pass (pipe %u/%u, %ux%u, %u colors, %u buffers)",
+             pass, d->pipe.index, d->pipe.gen, d->width, d->height, d->color_count,
+             d->buffer_count);
+        return NULL;
     }
     PassFormat format = { .color_count = (uint8_t)d->color_count, .view_mask = d->view_mask,
         .depth_resolve_mode = d->has_depth && HANDLE_VALID(d->depth.resolve.image) ? d->depth.resolve_mode : RESOLVE_NONE };
@@ -3923,13 +3990,19 @@ static Pass *begin_graphics_pass(Gpu *g, const PassDesc *d) {
         Image image = is_depth ? d->depth.image.image : d->colors[i].image.image;
         if (!image.index || image.index >= IMAGE_CAPACITY || !g->images[image.index].image ||
             g->images[image.index].generation != image.gen) {
-            fail(g, "invalid pass attachment"); return NULL;
+            fail(g, "pass '%s' %s attachment: invalid handle {index %u, gen %u}",
+                 pass, is_depth ? "depth" : "color", image.index, image.gen);
+            return NULL;
         }
         if (is_depth) format.depth = g->images[image.index].format;
         else format.colors[i] = g->images[image.index].format;
     }
     VkPipeline pipeline = find_pipeline_variant(g, pipe, d->pipe, d->state, format);
-    if (!pipeline) { fail(g, "graphics pipeline variant not warmed"); return NULL; }
+    if (!pipeline) {
+        fail(g, "pass '%s': graphics pipeline variant not warmed (pipe %u/%u)",
+             pass, d->pipe.index, d->pipe.gen);
+        return NULL;
+    }
     host_arena_reset_to(&g->frame_arena, 0);
     Pass *p = host_arena_push(&g->frame_arena, sizeof *p);
     if (!p) { fail(g, "frame arena exhausted"); return NULL; }
@@ -5128,8 +5201,9 @@ uint32_t sampler_id(const Gpu *gpu, Sampler sampler) {
 static bool prepare_pass_images(Pass *p, const PassDesc *desc) {
     Gpu *g = p->gpu;
     if (!desc->image_count) return true;
+    const char *pass = desc->name ? desc->name : "unnamed";
     VkImageMemoryBarrier2 *barriers = host_arena_push(&g->frame_arena, 256 * sizeof *barriers);
-    if (!barriers) { fail(g, "frame image barrier capacity exhausted"); return false; }
+    if (!barriers) { fail(g, "pass '%s': image barrier capacity exhausted", pass); return false; }
     uint32_t n = 0;
     for (uint32_t i = 0; i < desc->image_count; ++i) {
         ImageUse use = desc->images[i]; ImageSub sub = use.image;
@@ -5153,10 +5227,18 @@ static bool prepare_pass_images(Pass *p, const PassDesc *desc) {
                             if (p->format.subpass_input_masks[sp] & 0x80u) found = true;
                 }
             }
-            if (!found) { fail(g, "input image must match an input in the subpass topology"); return false; }
+            if (!found) {
+                fail(g, "pass '%s' image[%u] '%s': input image must match an input in the subpass topology",
+                     pass, i, image_label(g, sub));
+                return false;
+            }
             continue;
         }
-        if (!sub.image.index || sub.image.index >= IMAGE_CAPACITY) { fail(g, "invalid declared image"); return false; }
+        if (!sub.image.index || sub.image.index >= IMAGE_CAPACITY) {
+            fail(g, "pass '%s' image[%u]: invalid handle {index %u, gen %u} (nil or out of range)",
+                 pass, i, sub.image.index, sub.image.gen);
+            return false;
+        }
         ImageSlot *image = &g->images[sub.image.index];
         uint32_t mips = sub.mip_count ? sub.mip_count : 1, layers = sub.layer_count ? sub.layer_count : 1;
         StageFlags allowed = p->graphics ? (STAGE_VERTEX | STAGE_FRAGMENT) : STAGE_COMPUTE;
@@ -5170,7 +5252,9 @@ static bool prepare_pass_images(Pass *p, const PassDesc *desc) {
             sub.mip >= image->mips || mips > image->mips - sub.mip ||
             sub.layer >= image->layers || layers > image->layers - sub.layer ||
             (uint64_t)mips * layers > 256 - p->tracked_count) {
-            fail(g, "unsupported declared image use"); return false;
+            fail(g, "pass '%s' image[%u] '%s': unsupported use (type %d, access %d, mips %u, layers %u)",
+                 pass, i, image_label(g, sub), (int)use.type, (int)use.access, mips, layers);
+            return false;
         }
         VkPipelineStageFlags2 stage = ((effective & STAGE_VERTEX) ? VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT : 0) |
             ((effective & STAGE_FRAGMENT) ? VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT : 0) |
@@ -5190,13 +5274,23 @@ static bool prepare_pass_images(Pass *p, const PassDesc *desc) {
                     j >= p->attachment_start[desc->color_count] &&
                     j < p->attachment_start[desc->color_count] + p->attachment_count[desc->color_count] &&
                     use.type == IMAGE_SAMPLED && use.access == ACC_READ && mips == 1) {
-                    if (!p->final_states[j].defined) { fail(g, "reading undefined depth layer"); return false; }
+                    if (!p->final_states[j].defined) {
+                        fail(g, "pass '%s' '%s': reading undefined depth layer", pass,
+                             image_label(g, sub));
+                        return false;
+                    }
                     already_read_only_depth = true; break;
                 }
-                fail(g, "overlapping image uses in a pass"); return false;
+                fail(g, "pass '%s' '%s': overlapping image uses (mip %u, layer %u)",
+                     pass, image_label(g, sub), sub.mip + m, sub.layer + l);
+                return false;
             }
             if (already_read_only_depth) continue;
-            if (use.access != ACC_WRITE && !state->defined) { fail(g, "reading undefined image content"); return false; }
+            if (use.access != ACC_WRITE && !state->defined) {
+                fail(g, "pass '%s' '%s': reading undefined content (mip %u, layer %u)",
+                     pass, image_label(g, sub), sub.mip + m, sub.layer + l);
+                return false;
+            }
             barriers[n++] = (VkImageMemoryBarrier2){ .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
                 .srcStageMask = state->stages, .srcAccessMask = state->access,
                 .dstStageMask = stage, .dstAccessMask = access, .oldLayout = state->layout, .newLayout = layout,
@@ -5207,7 +5301,9 @@ static bool prepare_pass_images(Pass *p, const PassDesc *desc) {
         }
         if (p->graphics && use.type == IMAGE_STORAGE && use.access != ACC_READ) {
             if (((effective & STAGE_VERTEX) && !g->vertex_stores) || ((effective & STAGE_FRAGMENT) && !g->fragment_stores)) {
-                fail(g, "graphics image writes unsupported by device"); return false;
+                fail(g, "pass '%s' '%s': graphics storage writes unsupported by device",
+                     pass, image_label(g, sub));
+                return false;
             }
             p->graphics_storage_write = true;
         }
@@ -5475,7 +5571,9 @@ static void bind_fixed_image(Pass *p, ImageSub sub, bool storage) {
     if (!p || p->failed) return;
     Gpu *g = p->gpu;
     if (!sub.image.index || sub.image.index >= IMAGE_CAPACITY) {
-        fail(g, "invalid image descriptor"); p->failed = true; return;
+        fail(g, "pass '%s': invalid image descriptor handle {index %u, gen %u}",
+             p->split_stats.name, sub.image.index, sub.image.gen);
+        p->failed = true; return;
     }
     ImageSlot *image = &g->images[sub.image.index];
     uint32_t mips = sub.mip_count ? sub.mip_count : 1, layers = sub.layer_count ? sub.layer_count : 1;
@@ -5495,7 +5593,9 @@ static void bind_fixed_image(Pass *p, ImageSub sub, bool storage) {
         sub.mip >= image->mips || mips > image->mips - sub.mip ||
         sub.layer >= image->layers || layers > image->layers - sub.layer ||
         (storage && (mips != 1 || depth_format(image->format)))) {
-        fail(g, "invalid or undeclared image descriptor"); p->failed = true; return;
+        fail(g, "pass '%s' image '%s': invalid or undeclared descriptor (mip %u, mips %u, layer %u, layers %u)",
+             p->split_stats.name, image_label(g, sub), sub.mip, mips, sub.layer, layers);
+        p->failed = true; return;
     }
     uint32_t index = storage ? BIND_STORAGE_IMAGES : BIND_SAMPLED_IMAGES;
     PassImgKey ikey;

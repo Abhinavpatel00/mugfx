@@ -541,6 +541,10 @@ bool gpu_merge_pipeline_cache(Gpu *g, DataSpan blob);
 
 void gpu_resize(Gpu *g, uint32_t width, uint32_t height);
 
+// Returns the most recent failure, with its source function and line. Every
+// failure is also logged immediately, so a later follow-on error cannot erase
+// the original cause from the log. Define VK_MOBILE_FAIL_FAST at compile time
+// to abort on the first failure instead of returning a nil handle.
 const char *gpu_error(const Gpu *g);
 void        gpu_wait_idle(Gpu *g);
 

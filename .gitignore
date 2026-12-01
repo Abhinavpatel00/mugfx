@@ -33,7 +33,8 @@ mobile/visualizer/pulse.apk
 mobile/visualizer/pulse.apk.idsig
 
 # Freetype build outputs (installed library + build directory)
-mui/external/freetype-inst/lib/libfreetype.a
+mui/external/freetype-inst/lib/
+mui/external/freetype-inst/share/
 mui/external/freetype/objs/
 
 # mui build outputs

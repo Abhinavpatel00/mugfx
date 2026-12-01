@@ -79,7 +79,7 @@ struct android_app;
  * glfwCreateWindowSurface. */
 MuiPlatform mui_platform_glfw(struct GLFWwindow *window);
 
-/* Android NativeActivity (the visualizer's proven loop, factored out).
+/* Android NativeActivity (the standard vk_mobile lifecycle loop, factored out).
  * Ownership of the android_app stays with the app's android_main(). */
 MuiPlatform mui_platform_android(struct android_app *app);
 

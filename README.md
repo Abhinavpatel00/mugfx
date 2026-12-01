@@ -1,20 +1,21 @@
-# mu — one repo, two renderers: laptop or mobile
+# mugfx
 
-This repository ships two Vulkan renderers side by side. Pick the one you need:
+`mugfx` is a small C Vulkan rendering library with two backends:
 
 | Target | Directory | What it is | Build |
 |--------|-----------|------------|-------|
-| **laptop / desktop** | `desktop/` | A small Vulkan 1.3 layer (`vk.h`/`vk.c`) plus a toon renderer (`main.c`) with an X11/Wayland window via GLFW. | `make` → `./desktop/toon` |
-| **mobile** | `mobile/` | `vk_mobile`, a mobile-first Vulkan API (`vk_mobile.h`/`vk_mobile.c`) with a pass compiler (`pass_cache.c`) and regression tests. | `make TARGET=mobile` → `mobile/libvk_mobile.a` |
-| **visualizer** | `mobile/visualizer/` | Pulse — Android music visualizer built on `vk_mobile` (bindful path) + `mu_lib/mu_audio` (AAudio synth + FFT). | `sh mobile/visualizer/build_apk.sh` → `pulse.apk` |
+| **desktop** | `desktop/` | A Vulkan 1.3 layer (`vk.h`/`vk.c`) with an X11/Wayland GLFW platform layer and a toon demo. | `make` → `./desktop/toon` |
+| **mobile** | `mobile/` | `vk_mobile`, a mobile-first Vulkan API (`vk_mobile.h`/`vk_mobile.c`) plus regression tests. | `make TARGET=mobile` → `mobile/libvk_mobile.a` |
+| **UI toolkit** | `mui/` | Optional retained-mode UI toolkit built on `vk_mobile`, with a gallery example and tests. | `make -C mui` |
+| **example** | `desktop/main.c`, `mui/examples/` | The only demos kept in this repository. | see above |
 
-The two targets share nothing at build time except the vendored libraries under
-`desktop/external/`; the mobile library reads `mu_lib`'s arena headers from
-there.
+Applications are separate repositories. This repo does not ship an Android APK,
+an app launcher, or app-specific assets. Little Garden is the reference launcher
+and consumes `mugfx` as a submodule.
 
 ## Build what you need
 
-### Laptop (desktop)
+### Desktop
 
 ```sh
 make               # ./desktop/toon, X11
@@ -41,13 +42,48 @@ The library needs the Vulkan headers in `desktop/external/vulkan/include` and
 `mobile/README.md` and `mobile/VK_MOBILE_BACKEND.md` for the API, build details,
 validation coverage and limitations.
 
+### mui
+
+```sh
+make -C mui            # libmui.a + gallery
+make -C mui test       # subsystem and Vulkan validation suites
+make -C mui syntax     # headers and all translation units with -Werror
+```
+
+## Use it from another project
+
+Add `mugfx` as a submodule and point the compiler at the headers:
+
+```sh
+git submodule add https://github.com/Abhinavpatel00/mugfx.git mugfx
+git submodule update --init --recursive
+```
+
+For the mobile backend, compile and link the library:
+
+```sh
+cc -std=c11 -O2 -Wall -Wextra -Werror \
+  -I mugfx/mobile \
+  -I mugfx/desktop/external/vulkan/include \
+  -I mugfx/desktop/external/mu_lib \
+  your_app.c mugfx/mobile/vk_mobile.c mugfx/mobile/pass_cache.c \
+  -lvulkan -lm
+```
+
+Or build `mugfx/mobile/libvk_mobile.a` once and link it. For the desktop
+backend, include `desktop/vk.h` and compile `desktop/vk.c` with a
+`platform.h` implementation, or use `desktop/platform.c` with GLFW.
+
 ## Layout
 
 ```
-desktop/   the laptop renderer: vk.h/vk.c, main.c, platform.c, shaders, tests,
-           and external/ (GLFW, mu_lib, Nuklear, volk, Vulkan headers)
-mobile/    vk_mobile.h/vk_mobile.c, pass_cache.c, tests/, docs, experimental/
+desktop/   vk.h/vk.c, platform.c, the toon example, shaders, tests
+mobile/    vk_mobile.h/vk_mobile.c, pass_cache.c, tests, bench, docs
+mui/       optional retained-mode UI toolkit, gallery example, tests
 ```
+
+Vendored build-time dependencies stay under `desktop/external/` and
+`mobile/external/`; `desktop/external/mu_lib` is a git submodule.
 
 ## Notes
 
@@ -56,27 +92,5 @@ mobile/    vk_mobile.h/vk_mobile.c, pass_cache.c, tests/, docs, experimental/
   `mobile/experimental/mg-docs/` for reference only.
 - `mobile/experimental/` holds earlier, non-shipped work (`mu` API, standalone
   barrier/tracker helpers). It is not part of the library build.
-
-
-
- # notice to the mugfx mobile api
-
-  • Handle all window events in onAppCmd (like handle_cmd):
-      • APP_CMD_INIT_WINDOW: build() once, or create_vk_surface() + gpu_resume() on resume.
-      • APP_CMD_TERM_WINDOW: gpu_suspend() + vkDestroySurfaceKHR() and mark have_surface = false.
-      • APP_CMD_CONFIG_CHANGED / APP_CMD_WINDOW_REDRAW_NEEDED: gpu_resize().
-  • Keep the ALooper_pollOnce loop non-blocking once ready: Use timeout = -1 only while !have_surface || !built, and set timeout = 0 inside the
-  while (ALooper_pollOnce(...) >= 0) drain loop (see android_main).
-  • Use per-instance state + singleTask: Allocate App per android_main call (calloc) and set android:launchMode="singleTask" in
-  AndroidManifest.xml:25.
-  • Follow vk_mobile pass & binding contracts:
-      • Call frame_begin(g) before frame_image(g).
-      • Declare every buffer and image used in the pass inside PassDesc.buffers / PassDesc.images with matching stage flags.
-      • Use vk_mobile's fixed descriptor sets in GLSL (set = 0 sampled image, set = 1 sampler, set = 3 std430 storage buffer).
-      • Pre-warm every (Pipe, DrawState, PassFormat) combination via pipe_warm, and call bind_pipe before set_state when switching pipelines.
-  • Log gpu_error(s->g) during bring-up: Log failures from gpu_create, gpu_set_surface, gpu_resume, frame_begin, and begin_pass (and check
-  gpu_error(s->g) after end_pass if a pass renders black) via adb logcat.
 - `AGENTS.md` (repository root) and `desktop/AGENTS.md` describe the C style
   rules used throughout.
-# mugfx
-# mugfx

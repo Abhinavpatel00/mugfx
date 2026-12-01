@@ -1,7 +1,7 @@
 /* mui_android.c -- Android NativeActivity platform backend (Option B: no
  * SDL3, no app dex, hasCode=false packaging preserved).
  *
- * The event loop is the one proven in mobile/visualizer/main.c, factored
+ * The event loop is the standard vk_mobile NativeActivity loop, factored
  * behind the MuiPlatform seam:
  *   APP_CMD_INIT_WINDOW        -> MUI_EVENT_RESIZE (surface appears)
  *   APP_CMD_TERM_WINDOW        -> MUI_EVENT_SUSPEND (gpu_suspend + destroy)

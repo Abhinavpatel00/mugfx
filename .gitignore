@@ -12,6 +12,10 @@ mobile/*.a
 mobile/pc_test
 mobile/smoke
 
+# Packaged artifacts
+*.apk
+*.idsig
+
 # Mobile scratch / research working files
 mobile/.freebuff/
 mobile/.scratch/
@@ -26,23 +30,12 @@ mesa/
 # Stray system file (not part of the project)
 .sudo_as_admin_successful
 
-# Prebuilt APKs and signing data
-dashboard/sysdash.apk
-dashboard/sysdash.apk.idsig
-mobile/visualizer/pulse.apk
-mobile/visualizer/pulse.apk.idsig
-
-# Freetype build outputs (installed library + build directory)
-mui/external/freetype-inst/lib/
-mui/external/freetype-inst/share/
-mui/external/freetype/objs/
-
 # mui build outputs
 mui/gallery
 mui/libmui.a
 mui/test_mui
 mui/src/*.o
-mui/src/platform/mui_glfw.o
+mui/src/platform/*.o
 
 # mu_lib perf test binaries
 desktop/external/mu_lib/perf_test/bench_fast_math

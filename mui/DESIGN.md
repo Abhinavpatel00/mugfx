@@ -57,10 +57,9 @@ backends:
 * `src/platform/mui_glfw.c` — desktop (GLFW already vendored in
   `desktop/external/glfw`), `glfwCreateWindowSurface` produces the
   `VkSurfaceKHR` that `gpu_set_surface` consumes.
-* `src/platform/mui_android.c` — NativeActivity, extracted from
-  `mobile/visualizer/main.c`'s proven `handle_cmd` / `ALooper_pollOnce` loop.
-  `vkCreateAndroidSurfaceKHR` on `gpu_raw_instance()`. Keeps the
-  `hasCode=false` aapt2 packaging.
+* `src/platform/mui_android.c` — NativeActivity using the vk_mobile
+  `handle_cmd` / `ALooper_pollOnce` loop. `vkCreateAndroidSurfaceKHR` on
+  `gpu_raw_instance()`. Keeps the `hasCode=false` aapt2 packaging.
 
 Known, accepted limitations of Option B (from the tradeoff analysis):
 
@@ -652,10 +651,10 @@ UTF-8 in ─► FriBidi (bidi levels, paragraph or span)
         ─► paint list glyph runs (quad per glyph, uv from page)
 ```
 
-Vendored: FreeType, HarfBuzz, FriBidi under `mui/external/` (or shared with
-`desktop/external` when added). Build flag `MUI_WITH_SHAPING=0` compiles a
-Latin-only path (FreeType metrics + no shaping) for size-constrained builds —
-the interfaces (`mui_text.h`) do not change.
+Dependencies: FreeType 2 is supplied by the system (`pkg-config freetype2`).
+HarfBuzz and FriBidi are not vendored yet. Build flag `MUI_WITH_SHAPING=0`
+compiles a Latin-only path (no FreeType, built-in rasterizer) for
+size-constrained builds — the interfaces (`mui_text.h`) do not change.
 
 ### 9.2 Caches (three levels)
 
@@ -886,7 +885,7 @@ perfectly with everything else (no separate "animation scene graph").
 Retarget = read `cur` and `vel`, set new `to`, reset `t` — no queuing, no
 cancellation bookkeeping (interruptible by construction). Evaluation order is
 `anim[]` array order (node insertion), with `dt` from the platform clock,
-clamped to `[1/240, 0.1] s` (same clamp as the visualizer loop). Same inputs →
+clamped to `[1/240, 0.1] s` (same clamp as the platform loop). Same inputs →
 same outputs; springs are deterministic ODE integration at fixed substeps.
 Budgets: `max_animations` (excess setter falls back to instant write + debug
 log — animations are never a reason to miss a frame).
@@ -954,8 +953,8 @@ Android-specific interleaving (from the repo's own `handle_cmd` recipe,
 §0.3): `APP_CMD_INIT_WINDOW` → `create_surface + gpu_resume`;
 `APP_CMD_TERM_WINDOW` → `gpu_suspend + vkDestroySurfaceKHR`;
 `CONFIG_CHANGED / WINDOW_REDRAW_NEEDED` → `gpu_resize`. The `ALooper_pollOnce`
-timeout stays `-1` only while `!have_surface`, else `0` — exactly the loop
-already proven in `mobile/visualizer/main.c`. When there is no surface,
+timeout stays `-1` only while `!have_surface`, else `0` — the loop used by
+`mui_android.c`. When there is no surface,
 `frame_begin` is never called: the UI keeps processing input and layout (so
 resume is instant) but renders nothing.
 
@@ -1122,7 +1121,7 @@ parallelized.
 
 ### 17.1 Lifecycle — copied from the working recipe
 
-`mui_android.c` is the visualizer's glue, factored: `handle_cmd` maps to
+`mui_android.c` is the NativeActivity glue: `handle_cmd` maps to
 platform events (§12), including `INIT_WINDOW/TERM_WINDOW/CONFIG_CHANGED/
 WINDOW_REDRAW_NEEDED/GAINED_FOCUS/LOST_FOCUS`, and the loop keeps the
 documented `timeout = -1` iff `!have_surface || !focused`. Surface creation:
@@ -1140,7 +1139,7 @@ documented `timeout = -1` iff `!have_surface || !focused`. Surface creation:
 | clipboard | raw JNI to `ClipboardManager` (`GetText`/`SetText` via `char*` conversions) — framework call, no app dex |
 | drag & drop | Android 13+ `DragEvent` needs Java listeners → roadmap; v1 desktop-only DnD via GLFW |
 | file picker | roadmap: JNI `Intent.ACTION_OPEN_DOCUMENT` helper behind the seam |
-| permissions | already solved in-repo: `ANativeActivity`'s `AAssetManager`… actually the visualizer's `request_permission()` JNI helper is reused verbatim |
+| permissions | `ANativeActivity`'s `AAssetManager` plus the `request_permission()` JNI helper in `mui_android.c` |
 | notifications / camera | out of scope for a UI toolkit; app domain, JNI later |
 | packaging | **unchanged**: aapt2 + zip + zipalign + apksigner, `hasCode=false`, `minSdk 30` (vk_mobile needs Vulkan 1.1 symbols) |
 
@@ -1360,7 +1359,6 @@ mugfx/
     ├── shaders/
     │   ├── ui.vert  ui.frag              GLSL source
     │   └── ui_spv.inc                    embedded SPIR-V (repo pattern)
-    ├── external/                          freetype, harfbuzz, fribidi (vendored)
     ├── examples/
     │   └── gallery.c                     tablet gallery — the example app
     └── tests/

@@ -68,39 +68,9 @@ reports selected Vulkan memory types and backend allocation counts without chang
 | `MOBILE_PORT_CHECKLIST.md` | Port checklist. |
 | `VK_MOBILE_REVIEW.md` | API review notes. |
 | `experimental/` | Older, non-shipped work (`mu` API, barrier/tracker helpers, `mg` design docs). Not part of the library. |
-| `visualizer/` | Pulse — Android music visualizer (`vk_mobile` bindful path + `mu_audio` FFT analysis). Built without Gradle via `build_apk.sh`. |
 
-## Music visualizer (`visualizer/`)
-
-**Pulse** is an Android NativeActivity music visualizer that uses `vk_mobile`
-as its rendering library and `mu_lib`/`mu_audio` for audio analysis. It runs on
-the Mali-G57 MC2 (Xiaomi 23128PC33I, Vulkan 1.3) at ~50 fps.
-
-- **Audio**: `mu_audio` (AAudio output) plays a built-in synth from the speaker,
-  so you hear music immediately. Tap toggles the analysis source between the
-  synth (what you hear) and the microphone (ambient sound; needs `RECORD_AUDIO`).
-  A radix-2 2048-point FFT feeds 128 log-spaced spectrum bands, a waveform,
-  RMS/levels and beat detection.
-- **Render**: two fullscreen Vulkan passes — a half-res scene pass (nebula,
-  plasma orb, radial spectrum ring, waveform ring, orbiting particles, beat
-  shockwave) composited to the swapchain with chromatic aberration, 8-tap bloom,
-  vignette, grain and filmic tonemap.
-- **API**: purely the **bindful** path (`bind_sampled_image`, `bind_sampler`,
-  `bind_storage_buffer`, `bind_uniform_buffer`). No per-pixel bindless descriptor
-  indices. See the bindless measurement notes below.
-- **Shaders**: embedded SPIR-V via `shader_load_code` / `ShaderDesc.code`, so the
-  APK carries its shaders without runtime temp files.
-- **Package**: built without Gradle (`aapt2` + `zip` + `zipalign` + `apksigner`),
-  linked at API 30 (API-26 `libvulkan.so` lacks the Vulkan 1.1 symbols `vk_mobile`
-  needs), `minSdk 30`, portrait-locked, `hasCode="false"`, `extractNativeLibs="false"`.
-
-```sh
-cd mobile/visualizer
-sh build_apk.sh            # -> pulse.apk (arm64-v8a)
-adb install -r -t pulse.apk
-adb shell pm grant dev.mu.pulse android.permission.RECORD_AUDIO
-adb shell am start -n dev.mu.pulse/android.app.NativeActivity
-```
+Android applications live in their own repositories and consume `vk_mobile` as
+a library. Little Garden is the reference launcher and is not shipped here.
 
 ## Bindless vs bindful (measured on Mali-G57 MC2)
 
@@ -119,9 +89,7 @@ Bindful is fastest, and non-uniform bindless is catastrophic on Mali. So `vk_mob
 is bindful-first: sets 0–8 are explicit fixed bindings (sampled images, samplers,
 storage images, storage buffer, uniform buffer, input attachments), push constants
 ≤ 128 bytes, and descriptor-indexing bindless is available only as an opt-in path
-(non-uniform is strongly discouraged). The visualizer uses the bindful path.
-
-```
+(non-uniform is strongly discouraged). Applications should use the bindful path.
 
 ## Tests
 

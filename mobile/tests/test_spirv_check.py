@@ -37,9 +37,8 @@ class ShaderChecks(unittest.TestCase):
             self.assertIn(contains, p.stdout + p.stderr)
 
     def test_existing_shaders(self):
-        files = [('visualizer/shaders/fullscreen.vert', 'vert', '4'),
-                 ('visualizer/shaders/scene.frag', 'frag', '4'),
-                 ('visualizer/shaders/composite.frag', 'frag', '4'),
+        files = [('tests/async_frame.vert', 'vert', '4'),
+                 ('tests/async_frame.frag', 'frag', '4'),
                  ('tests/compute_indirect.comp', 'comp', '4'),
                  ('tests/async_frame_images.comp', 'comp', '4'),
                  ('tests/attachment_input.frag', 'frag', '6')]

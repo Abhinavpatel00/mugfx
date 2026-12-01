@@ -23,13 +23,8 @@ INC     := -Iinclude -Isrc \
 
 ifeq ($(MUI_WITH_SHAPING),1)
 DEFS    := -DMUI_WITH_SHAPING=1
-ifneq ($(wildcard external/freetype-inst/lib/libfreetype.a),)
-FT_INC  := -Iexternal/freetype-inst/include/freetype2
-TEXTLIBS := external/freetype-inst/lib/libfreetype.a -lbz2 -lz
-else
 FT_INC  := $(shell pkg-config --cflags freetype2 2>/dev/null || echo -I/usr/include/freetype2)
-TEXTLIBS := -lfreetype
-endif
+TEXTLIBS := $(shell pkg-config --libs freetype2 2>/dev/null || echo -lfreetype)
 else
 DEFS    := -DMUI_WITH_SHAPING=0
 FT_INC  :=

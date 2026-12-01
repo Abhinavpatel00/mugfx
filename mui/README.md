@@ -24,6 +24,9 @@ tradeoffs vs Flutter/Compose/Qt Quick/ImGui/React Native).
 
 ## Build & Test
 
+Desktop builds need Vulkan, GLFW and FreeType 2 (`freetype2` from pkg-config).
+`MUI_WITH_SHAPING=0` removes the FreeType dependency.
+
 ```sh
 make -C mui syntax                  # -std=c17 -Wall -Wextra -Werror check across all TUs
 make -C mui -j4                     # builds ../mobile/libvk_mobile.a, libmui.a, and gallery

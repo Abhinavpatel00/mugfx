@@ -15,6 +15,12 @@ and consumes `mugfx` as a submodule.
 
 ## Build what you need
 
+Initialize the vendored submodule first:
+
+```sh
+git submodule update --init --recursive
+```
+
 ### Desktop
 
 ```sh

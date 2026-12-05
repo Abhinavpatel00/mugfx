@@ -125,7 +125,7 @@ int main(int argc, char **argv) {
     if (c.alloc_success!=4u*count || c.submits!=2u*count || c.pool_create!=4u*count || c.pool_create!=c.pool_destroy) { fprintf(stderr,"pulse-like passes failed: %s\n",gpu_error(g)); return 1; }
     printf("device\t%s\t%u\t%d\t%u\n",info.name,info.vulkan_api_version,(int)info.descriptor_indexing,info.min_storage_buffer_offset_alignment);
     report("pulse_like",cpu,wall,4u*count);
-    Readback *rb=readback_image(g,SUB(out)); assert(rb); const uint8_t *pix=readback_data(g,rb).data;
+    Readback *rb=readback_image_sync(g,SUB(out)); assert(rb); const uint8_t *pix=readback_data(g,rb).data;
     // scene tint times composite tint: roughly 1, .25, .0625, 1.
     assert(pix[0]>=253 && pix[1]>=62 && pix[1]<=65 && pix[2]>=14 && pix[2]<=17 && pix[3]==255);
     readback_destroy(g,rb);

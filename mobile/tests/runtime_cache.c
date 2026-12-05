@@ -68,14 +68,14 @@ int main(int argc, char **argv) {
     desc.colors[0] = attach_clear(c, 0, 0, 1, 1);
     p = begin_pass(g, &desc); assert(p); end_pass(p);
     assert(render_pass_created == rp0 + 1 && framebuffer_created == fb0 + 3);
-    Readback *rb = readback_image(g, SUB(c)); assert(rb);
+    Readback *rb = readback_image_sync(g, SUB(c)); assert(rb);
     DataSpan data = readback_data(g, rb); assert(data.size == 8 * 8 * 4);
     const uint8_t *pixels = data.data;
     for (unsigned i = 0; i < 64; ++i)
         assert(pixels[4*i] == 0 && pixels[4*i+1] == 0 && pixels[4*i+2] == 255 && pixels[4*i+3] == 255);
     readback_destroy(g, rb);
 
-    // LOAD/STORE topology is part of the pass key and must not alias CLEAR.
+    // VM_LOAD/VM_STORE topology is part of the pass key and must not alias VM_CLEAR.
     desc.colors[0] = attach_keep(c);
     p = begin_pass(g, &desc); assert(p); end_pass(p);
     assert(render_pass_created == rp0 + 2 && framebuffer_created == fb0 + 4);

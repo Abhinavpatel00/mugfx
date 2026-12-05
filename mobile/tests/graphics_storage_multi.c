@@ -51,11 +51,11 @@ int main(int argc, char **argv) {
     SplitPassStats detail=stats.split_passes[0];
     assert(strcmp(detail.name,"storage test")==0 && detail.width==8 && detail.height==8 && detail.samples==SC_1);
     assert(detail.storage_splits==storage_splits && detail.indirect_count_splits==expansions);
-    assert(detail.color_count==1 && detail.colors[0].format==FMT_RGBA8_UNORM && detail.colors[0].load==CLEAR &&
-        detail.colors[0].store==STORE && !detail.colors[0].resolve && !detail.has_depth);
-    Readback *rb=readback_buffer(g,r); assert(rb); const uint32_t *x=readback_data(g,rb).data;
+    assert(detail.color_count==1 && detail.colors[0].format==FMT_RGBA8_UNORM && detail.colors[0].load==VM_CLEAR &&
+        detail.colors[0].store==VM_STORE && !detail.colors[0].resolve && !detail.has_depth);
+    Readback *rb=readback_buffer_sync(g,r); assert(rb); const uint32_t *x=readback_data(g,rb).data;
     for(int i=0;i<64;i++) if(x[i]!=expected){fprintf(stderr,"storage %d: %u\n",i,x[i]);return 2;}
-    readback_destroy(g,rb); rb=readback_image(g,SUB(img)); assert(rb);
+    readback_destroy(g,rb); rb=readback_image_sync(g,SUB(img)); assert(rb);
     const unsigned char *pixels=readback_data(g,rb).data;
     for(int i=0;i<64;i++) if(pixels[4*i] || pixels[4*i+1]!=255 || pixels[4*i+2] || pixels[4*i+3]!=255) {
         fprintf(stderr,"pixel %d: %u %u %u %u\n",i,pixels[4*i],pixels[4*i+1],pixels[4*i+2],pixels[4*i+3]);return 3;

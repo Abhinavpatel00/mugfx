@@ -58,7 +58,7 @@ int main(int argc, char **argv) {
         uint64_t wall_ns = time_ns(CLOCK_MONOTONIC) - wall_start;
         FrameStats stats = frame_stats(g);
         assert(stats.pass_splits == (workload && telemetry ? warm + count : 0));
-        Readback *rb = readback_image(g, SUB(img)); assert(rb);
+        Readback *rb = readback_image_sync(g, SUB(img)); assert(rb);
         DataSpan bytes = readback_data(g, rb); assert(bytes.size == 8 * 8 * 4);
         const uint8_t *pixel = bytes.data;
         for (unsigned i = 0; i < 64; ++i)
@@ -66,7 +66,7 @@ int main(int argc, char **argv) {
                    pixel[4*i+2] == 0 && pixel[4*i+3] == 255);
         readback_destroy(g, rb);
         if (workload) {
-            rb = readback_buffer(g, range); assert(rb);
+            rb = readback_buffer_sync(g, range); assert(rb);
             const uint32_t *values = readback_data(g, rb).data;
             for (unsigned i = 0; i < 64; ++i) assert(values[i] == 2 * (warm + count));
             readback_destroy(g, rb);

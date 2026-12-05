@@ -31,7 +31,7 @@ int main(int argc, char **argv) {
             else draw_indexed_indirect(p,SPAN_NIL,indexed,2,sizeof di[0]); }
         else { draw_indirect(p,SPAN_NIL,indirect,2,sizeof d[0]); }
         end_pass(p);
-        Readback *r=readback_image(g,SUB(image)); assert(r); const uint8_t *b=readback_data(g,r).data;
+        Readback *r=readback_image_sync(g,SUB(image)); assert(r); const uint8_t *b=readback_data(g,r).data;
         for(int y=0;y<8;y++) for(int x=0;x<8;x++) { const uint8_t *px=b+4*(y*8+x);
             if(px[0]!=(x<4?255:0) || px[1]!=(x<4?0:255) || px[2]!=(first?255:0) || px[3]!=255) {
                 fprintf(stderr,"mode %d pixel %d,%d: %u %u %u %u\n",mode,x,y,px[0],px[1],px[2],px[3]);return 1; }

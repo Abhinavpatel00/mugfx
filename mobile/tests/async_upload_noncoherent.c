@@ -19,7 +19,7 @@ int main(void) {
     assert(!HANDLE_VALID(upload_buffer_async(g,r,bytes))); assert(strstr(gpu_error(g),"flush failed"));
     UploadTicket t=upload_buffer_async(g,r,bytes); assert(HANDLE_VALID(t) && flushes==2);
     assert(upload_ticket_wait(g,t,UINT64_MAX)==UPLOAD_TICKET_COMPLETE); assert(upload_ticket_release(g,t));
-    Readback *rb=readback_buffer(g,r); assert(rb && !memcmp(readback_data(g,rb).data,bytes,sizeof bytes));
+    Readback *rb=readback_buffer_sync(g,r); assert(rb && !memcmp(readback_data(g,rb).data,bytes,sizeof bytes));
     readback_destroy(g,rb); buffer_destroy(g,b); assert(gpu_try_destroy(g));
     puts("simulated noncoherent staging flush and failure passed"); return 0;
 }

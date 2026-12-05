@@ -192,8 +192,8 @@ can leave destination contents indeterminate; recover the device rather than
 using it as if the upload succeeded. On uncertain submission errors, the
 backend retains possible in-flight resources until a device idle/lost-device
 wait. `gpu_try_destroy()` reports whether teardown was safe; if it returns
-false the Gpu remains alive and may be retried. `gpu_destroy()` is the legacy
-void wrapper and cannot report that failure.
+false the Gpu remains alive and may be retried. `gpu_destroy()` returns the same
+checked result.
 
 `make async-upload-test` requires the host Vulkan test dependencies, XCB and
 Xvfb. It checks a 20 MiB-plus upload, source reuse, readback, range hazards,
@@ -342,7 +342,9 @@ this lifecycle checklist:
    int32_t wh = ANativeWindow_getHeight(app->window);
    GpuInfo info = gpu_info(gpu);
    if (ww > 0 && wh > 0 && ((uint32_t)ww != info.width || (uint32_t)wh != info.height)) {
-       gpu_resize(gpu, (uint32_t)ww, (uint32_t)wh);
+       if (!gpu_resize(gpu, (uint32_t)ww, (uint32_t)wh)) {
+           /* Handle gpu_error(gpu); retry after the surface is usable. */
+       }
    }
    ```
    Call `gpu_resize()` *before* updating your projection/UI layout and *before* `frame_begin()`,

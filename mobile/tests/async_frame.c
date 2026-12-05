@@ -94,11 +94,11 @@ int main(int argc, char **argv) {
             stats.split_passes[0].indirect_count_splits==count_split);
         if (idle_calls != before) { fprintf(stderr,"unexpected idle call in frame %u\n",i); return 4; }
     }
-    Readback *rb=readback_buffer(g,r); assert(rb); const uint32_t *v=readback_data(g,rb).data;
+    Readback *rb=readback_buffer_sync(g,r); assert(rb); const uint32_t *v=readback_data(g,rb).data;
     for(unsigned i=0;i<16;i++) if(v[i]!=60){fprintf(stderr,"bad result %u: %u\n",i,v[i]);return 5;}
-    readback_destroy(g,rb); rb=readback_buffer(g,fr); assert(rb); v=readback_data(g,rb).data;
+    readback_destroy(g,rb); rb=readback_buffer_sync(g,fr); assert(rb); v=readback_data(g,rb).data;
     for(unsigned i=0;i<64;i++) if(v[i]!=120){fprintf(stderr,"bad fragment count %u: %u\n",i,v[i]);return 5;}
-    readback_destroy(g,rb); rb=readback_image(g,SUB(out)); assert(rb);
+    readback_destroy(g,rb); rb=readback_image_sync(g,SUB(out)); assert(rb);
     assert(memcmp(readback_data(g,rb).data,pixels,64)==0); readback_destroy(g,rb);
     // Destroying resources and swapchain after queued frames must retire all references.
     assert(frame_begin(g));

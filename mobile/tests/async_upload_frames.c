@@ -68,7 +68,7 @@ int main(int argc, char **argv) {
     assert(gpu_memory_stats(g,&retired) && retired.counters_valid);
     assert(pending.live_allocations==retired.live_allocations+12);
     assert(pending.live_bytes>retired.live_bytes && retired.peak_bytes>=pending.live_bytes);
-    Readback *rb=readback_buffer(g,all); assert(rb);
+    Readback *rb=readback_buffer_sync(g,all); assert(rb);
     const uint32_t *out=readback_data(g,rb).data;
     assert(out[3]==106); readback_destroy(g,rb);
     pipe_destroy(g,pipe); buffer_destroy(g,b); gpu_suspend(g);

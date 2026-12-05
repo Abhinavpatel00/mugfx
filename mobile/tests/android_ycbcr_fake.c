@@ -43,7 +43,7 @@ int main(void) {
     Image converted=copy_ycbcr_image(g,image,4,4,&conversion,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
         VK_QUEUE_FAMILY_IGNORED,VK_PIPELINE_STAGE_2_TRANSFER_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
     if(!HANDLE_VALID(converted)){fprintf(stderr,"%s\n",gpu_error(g));return 1;}
-    Readback *rb=readback_image(g,SUB(converted)); assert(rb); const uint8_t *v=readback_data(g,rb).data;
+    Readback *rb=readback_image_sync(g,SUB(converted)); assert(rb); const uint8_t *v=readback_data(g,rb).data;
     for(unsigned i=0;i<16;i++) {
         const uint8_t expected[4]={218,104,15,255};
         for(unsigned j=0;j<4;j++) if(v[4*i+j]+3<expected[j] || v[4*i+j]>expected[j]+3) {

@@ -56,8 +56,8 @@
 // draw commands must respect max_multiview_instance_index.
 // Image transfers operate on a whole
 // mip aspect and array layer or a whole 3-D mip, require matching transfer usage
-// and sufficient staging capacity. Readback/LOAD needs defined contents (a
-// whole attachment CLEAR or LOAD); a draw does not prove full coverage.
+// and sufficient staging capacity. Readback/VM_LOAD needs defined contents (a
+// whole attachment VM_CLEAR or VM_LOAD); a draw does not prove full coverage.
 // Compressed formats and anisotropy require corresponding device features.
 // Android hardware-buffer imports and external-format conversion copies have
 // restrictions documented at their declarations and need Android device tests.
@@ -247,25 +247,25 @@ typedef enum StageFlags {
 
 _Static_assert(STAGE_MESH <= 0xFF, "defined stage bits fit in one byte");
 
-// CLEAR or DONT_CARE can avoid loading prior attachment contents.
-typedef enum Load {
-    LOAD,
-    CLEAR,
-    DONT_CARE
-} Load;
+// VM_CLEAR or VM_DONT_CARE can avoid loading prior attachment contents.
+typedef enum VmLoad {
+    VM_LOAD,
+    VM_CLEAR,
+    VM_DONT_CARE
+} VmLoad;
 
 // Attachment store/final-layout policy:
-// STORE: preserve for sampling; swapchain images transition to PRESENT.
-// STORE_ATTACH: preserve in an appropriate attachment layout.
-// STORE_DISCARD: contents need not be preserved. This does not remove
+// VM_STORE: preserve for sampling; swapchain images transition to PRESENT.
+// VM_STORE_ATTACH: preserve in an appropriate attachment layout.
+// VM_STORE_DISCARD: contents need not be preserved. This does not remove
 // dependencies on prior readers/writers or guarantee zero external traffic.
 // Render-pass finalLayout does not replace memory dependencies. Transition
 // costs and supported layouts depend on device, format, and usage.
-typedef enum Store {
-    STORE,
-    STORE_ATTACH,
-    STORE_DISCARD
-} Store;
+typedef enum VmStore {
+    VM_STORE,
+    VM_STORE_ATTACH,
+    VM_STORE_DISCARD
+} VmStore;
 
 typedef enum ResolveMode {
     RESOLVE_NONE = 0,
@@ -439,7 +439,7 @@ typedef struct GpuInfo {
     // (sample_counts & SC_4) != 0. Query format-specific support too.
     uint32_t sample_counts;
 
-    bool unified_memory;            // CPU and GPU share physical LPDDR
+    bool unified_memory;            // at least one memory type is host-visible and device-local
     bool lazy_transient_memory;     // LAZILY_ALLOCATED tile-only memory
     bool buffer_device_address;
     bool descriptor_indexing;
@@ -452,7 +452,7 @@ typedef struct GpuInfo {
     bool fragment_storage_writes;
     uint32_t max_multiview_views;
     uint32_t max_multiview_instance_index;
-    bool dynamic_rendering;         // if false the backend keeps a VkRenderPass cache
+    bool dynamic_rendering;         // true only when this backend uses dynamic rendering
     bool shader_float16;            // shader float16 feature enabled; throughput varies
     bool draw_indirect_count;
     bool draw_indirect_first_instance;
@@ -466,9 +466,8 @@ Gpu *gpu_create(const GpuDesc *desc);
 // was NULL) and must not be accessed. Device loss permits teardown after the
 // idle wait reports it, but does not imply successful work.
 bool   gpu_try_destroy(Gpu *g);
-// Compatibility wrapper; ignores gpu_try_destroy's result. Prefer the checked
-// form when teardown failures must be handled.
-void   gpu_destroy(Gpu *g);
+// Same checked teardown behavior as gpu_try_destroy.
+bool   gpu_destroy(Gpu *g);
 
 GpuInfo gpu_info(const Gpu *g);
 
@@ -539,7 +538,9 @@ bool gpu_pipeline_cache_identity(const Gpu *g, GpuPipelineCacheIdentity *out);
 // all Gpu operations, callers must externally synchronize host access.
 bool gpu_merge_pipeline_cache(Gpu *g, DataSpan blob);
 
-void gpu_resize(Gpu *g, uint32_t width, uint32_t height);
+// Returns whether swapchain/frame-sized image recreation succeeded. On failure,
+// the requested dimensions remain recorded and resize may be retried.
+bool gpu_resize(Gpu *g, uint32_t width, uint32_t height);
 
 // Returns the most recent failure, with its source function and line. Every
 // failure is also logged immediately, so a later follow-on error cannot erase
@@ -971,8 +972,8 @@ void frame_pre_rotation_matrix(const Gpu *g, float out_mat4[16]);
 typedef struct Attach {
     ImageSub image;
 
-    Load  load;
-    Store store;
+    VmLoad  load;
+    VmStore store;
 
     float clear[4];
 
@@ -1060,7 +1061,7 @@ typedef struct PassDesc {
 // ============================================================
 
 static inline Attach attach_clear(Image img, float r, float g, float b, float a) {
-    return (Attach){ .image = SUB(img), .load = CLEAR, .store = STORE,
+    return (Attach){ .image = SUB(img), .load = VM_CLEAR, .store = VM_STORE,
                        .clear = { r, g, b, a } };
 }
 
@@ -1068,7 +1069,7 @@ static inline Attach attach_clear(Image img, float r, float g, float b, float a)
 // an optimization opportunity, not a guarantee.
 static inline Attach attach_msaa_transient(Image msaa, Image resolve_img,
                                                 float r, float g, float b, float a) {
-    return (Attach){ .image = SUB(msaa), .load = CLEAR, .store = STORE_DISCARD,
+    return (Attach){ .image = SUB(msaa), .load = VM_CLEAR, .store = VM_STORE_DISCARD,
                        .clear = { r, g, b, a },
                        .resolve = SUB(resolve_img), .resolve_mode = RESOLVE_AVERAGE };
 }
@@ -1076,19 +1077,19 @@ static inline Attach attach_msaa_transient(Image msaa, Image resolve_img,
 // Transient attachment intended for subpass G-buffer use; merging may vary.
 static inline Attach attach_transient(Image transient_img,
                                            float r, float g, float b, float a) {
-    return (Attach){ .image = SUB(transient_img), .load = CLEAR,
-                       .store = STORE_DISCARD, .clear = { r, g, b, a } };
+    return (Attach){ .image = SUB(transient_img), .load = VM_CLEAR,
+                       .store = VM_STORE_DISCARD, .clear = { r, g, b, a } };
 }
 
 static inline Attach attach_write(Image img) {
-    return (Attach){ .image = SUB(img), .load = DONT_CARE, .store = STORE };
+    return (Attach){ .image = SUB(img), .load = VM_DONT_CARE, .store = VM_STORE };
 }
 
 // Loads what is already there and leaves it ready to be attached again. Using
-// STORE here would push the image to SHADER_READ_ONLY and make the next pass
+// VM_STORE here would push the image to SHADER_READ_ONLY and make the next pass
 // transition it straight back.
 static inline Attach attach_keep(Image img) {
-    return (Attach){ .image = SUB(img), .load = LOAD, .store = STORE_ATTACH };
+    return (Attach){ .image = SUB(img), .load = VM_LOAD, .store = VM_STORE_ATTACH };
 }
 
 // Clears depth and KEEPS it, because a depth image that a later pass samples
@@ -1099,18 +1100,18 @@ static inline Attach attach_clear_depth(Image img, float depth) {
 }
 
 static inline Attach attach_transient_depth(Image transient_depth, float depth) {
-    return (Attach){ .image = SUB(transient_depth), .load = CLEAR,
-                       .store = STORE_DISCARD, .clear = { depth, 0, 0, 0 } };
+    return (Attach){ .image = SUB(transient_depth), .load = VM_CLEAR,
+                       .store = VM_STORE_DISCARD, .clear = { depth, 0, 0, 0 } };
 }
 
 // Intended read-only depth attachment. Sampling simultaneously also requires
 // compatible layouts and valid Vulkan synchronization; backend work is TBD.
 static inline Attach attach_depth_read(Image img) {
-    return (Attach){ .image = SUB(img), .load = LOAD, .store = STORE,
+    return (Attach){ .image = SUB(img), .load = VM_LOAD, .store = VM_STORE,
                        .read_only = true };
 }
 
-static inline Attach attach_sub(ImageSub sub, Load load, Store store) {
+static inline Attach attach_sub(ImageSub sub, VmLoad load, VmStore store) {
     return (Attach){ .image = sub, .load = load, .store = store };
 }
 
@@ -1314,11 +1315,11 @@ void copy_image(Upload *u, ImageSub src, ImageSub dst);
 // Requires transfer source/destination usage and initialized base mip per layer.
 void generate_mips(Upload *u, Image img);
 
-// Readbacks currently complete synchronously before returning.
-Readback *readback_buffer(Gpu *g, Range src);
-// Whole initialized mip aspect/layer or 3-D mip; readback completes synchronously.
-Readback *readback_image(Gpu *g, ImageSub src);
-bool        readback_ready(const Gpu *g, const Readback *r);
+// These calls wait for queued GPU work and copy into host memory before return.
+// The sync suffix is explicit because this API currently has no async readback.
+Readback *readback_buffer_sync(Gpu *g, Range src);
+// Whole initialized mip aspect/layer or 3-D mip.
+Readback *readback_image_sync(Gpu *g, ImageSub src);
 DataSpan  readback_data(const Gpu *g, const Readback *r);
 void        readback_destroy(Gpu *g, Readback *r);
 
@@ -1354,8 +1355,8 @@ typedef struct GpuProfileResult {
 // Names are copied and truncated; no attachment bandwidth is measured here.
 typedef struct SplitAttachmentStats {
     Format format;
-    Load load;
-    Store store;
+    VmLoad load;
+    VmStore store;
     bool resolve;
 } SplitAttachmentStats;
 

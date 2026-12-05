@@ -68,7 +68,7 @@ void __wrap_vkDestroyBuffer(VkDevice d, VkBuffer b, const VkAllocationCallbacks 
     ++buffer_destroys; __real_vkDestroyBuffer(d,b,a);
 }
 static void check_readback(Gpu *g, Range r, const void *expected) {
-    Readback *rb=readback_buffer(g,r); assert(rb);
+    Readback *rb=readback_buffer_sync(g,r); assert(rb);
     DataSpan data=readback_data(g,rb); assert(data.size==r.size && !memcmp(data.data,expected,data.size));
     readback_destroy(g,rb);
 }

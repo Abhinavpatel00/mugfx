@@ -30,9 +30,9 @@ int main(int argc, char **argv) {
     next_subpass(p); draw(p,SPAN_NIL,3,1); draw(p,SPAN_NIL,3,1);
     unsigned expected=4;
     end_pass(p);
-    Readback *rb=readback_buffer(g,r); assert(rb); const uint32_t *x=readback_data(g,rb).data;
+    Readback *rb=readback_buffer_sync(g,r); assert(rb); const uint32_t *x=readback_data(g,rb).data;
     for(int i=0;i<64;i++) if(x[i]!=expected){fprintf(stderr,"storage %d: %u\n",i,x[i]);return 2;}
-    readback_destroy(g,rb); rb=readback_image(g,SUB(img)); assert(rb);
+    readback_destroy(g,rb); rb=readback_image_sync(g,SUB(img)); assert(rb);
     const unsigned char *pixels=readback_data(g,rb).data;
     for(int i=0;i<64;i++) if(pixels[4*i] || pixels[4*i+1]!=255 || pixels[4*i+2] || pixels[4*i+3]!=255) {
         fprintf(stderr,"pixel %d: %u %u %u %u\n",i,pixels[4*i],pixels[4*i+1],pixels[4*i+2],pixels[4*i+3]);return 3;

@@ -973,9 +973,13 @@ Gpu *gpu_create(const GpuDesc *desc) {
     bool visible_heap[VK_MAX_MEMORY_HEAPS] = {false};
     for (uint32_t i = 0; i < g->memory_properties.memoryTypeCount; ++i) {
         VkMemoryType m = g->memory_properties.memoryTypes[i];
+        if ((m.propertyFlags & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) ==
+            (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+            info->unified_memory = true;
         if (m.propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) visible_heap[m.heapIndex] = true;
         if (m.propertyFlags & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) info->lazy_transient_memory = true;
     }
+    info->dynamic_rendering = false;
     for (uint32_t i = 0; i < g->memory_properties.memoryHeapCount; ++i)
         if (visible_heap[i]) info->visible_device_memory += g->memory_properties.memoryHeaps[i].size;
     g->stats.pipeline_stats_valid = g->pipeline_stats_pool != VK_NULL_HANDLE;
@@ -1167,7 +1171,7 @@ bool gpu_try_destroy(Gpu *g) {
     { HostArena persistent = g->persistent_arena; host_arena_destroy(&persistent); }
     return true;
 }
-void gpu_destroy(Gpu *g) { (void)gpu_try_destroy(g); }
+bool gpu_destroy(Gpu *g) { return gpu_try_destroy(g); }
 GpuInfo gpu_info(const Gpu *g) { return g ? g->info : (GpuInfo){0}; }
 bool gpu_memory_stats(const Gpu *g, GpuMemoryStats *out) {
     if (!g || !out) return false;
@@ -1514,7 +1518,7 @@ void copy_buffer(Upload *u, Range src, Range dst) {
     b->writer_access |= VK_ACCESS_2_HOST_WRITE_BIT;
     buffer_record_write(b, dst, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_WRITE_BIT);
 }
-Readback *readback_buffer(Gpu *g, Range src) {
+Readback *readback_buffer_sync(Gpu *g, Range src) {
     BufferSlot *s;
     if (!g || !range_slot(g, src, &s)) return NULL;
     if (g->active_pass || g->upload_open) { fail(g, "cannot read back inside an active scope"); return NULL; }
@@ -1536,7 +1540,6 @@ Readback *readback_buffer(Gpu *g, Range src) {
     r->next = g->readbacks; g->readbacks = r;
     return r;
 }
-bool readback_ready(const Gpu *g, const Readback *r) { return g && r && r->owner == g; }
 DataSpan readback_data(const Gpu *g, const Readback *r) {
     if (!g || !r || r->owner != g) return (DataSpan){0};
     return (DataSpan){r->bytes, (uint32_t)r->size};
@@ -2655,7 +2658,7 @@ int main(void) {
         uint32_t values[4] = {i, i + 1, i + 2, i + 3};
         Upload *u = begin_upload(g); assert(u);
         upload_buffer(u, staging, values); end_upload(u);
-        Readback *r = readback_buffer(g, staging); assert(r && readback_ready(g, r));
+        Readback *r = readback_buffer_sync(g, staging); assert(r);
         DataSpan bytes = readback_data(g, r);
         assert(bytes.size == sizeof values && !memcmp(bytes.data, values, sizeof values));
         readback_destroy(g, r);
@@ -2668,13 +2671,13 @@ int main(void) {
     assert(HANDLE_VALID(texture));
     ImageSub mip0 = SUB_MIP(texture, 0, 1), mip1 = SUB_MIP(texture, 1, 1);
     ImageSub layer1 = { .image = texture, .mip_count = 1, .layer = 1, .layer_count = 1 };
-    assert(!readback_image(g, mip0)); // uninitialized subresource
+    assert(!readback_image_sync(g, mip0)); // uninitialized subresource
     Upload *u = begin_upload(g); assert(u);
     upload_image(u, mip0, pixels, sizeof pixels);
     upload_image(u, mip1, small, sizeof small);
     copy_image(u, mip0, layer1);
     end_upload(u);
-    Readback *ir0 = readback_image(g, mip0), *ir1 = readback_image(g, mip1), *ir2 = readback_image(g, layer1);
+    Readback *ir0 = readback_image_sync(g, mip0), *ir1 = readback_image_sync(g, mip1), *ir2 = readback_image_sync(g, layer1);
     assert(ir0 && ir1 && ir2);
     assert(readback_data(g, ir0).size == sizeof pixels && !memcmp(readback_data(g, ir0).data, pixels, sizeof pixels));
     assert(readback_data(g, ir1).size == sizeof small && !memcmp(readback_data(g, ir1).data, small, sizeof small));
@@ -2687,7 +2690,7 @@ int main(void) {
     assert(HANDLE_VALID(mipped));
     u = begin_upload(g); assert(u); upload_image(u, SUB(mipped), solid, sizeof solid);
     generate_mips(u, mipped); end_upload(u);
-    Readback *last_mip = readback_image(g, SUB_MIP(mipped, 2, 1));
+    Readback *last_mip = readback_image_sync(g, SUB_MIP(mipped, 2, 1));
     assert(last_mip && readback_data(g, last_mip).size == 4);
     assert(!memcmp(readback_data(g, last_mip).data, solid, 4));
     readback_destroy(g, last_mip); image_destroy(g, mipped);
@@ -2697,7 +2700,7 @@ int main(void) {
     unsigned char voxels[256]; memset(voxels, 42, sizeof voxels);
     u = begin_upload(g); assert(u); upload_image(u, SUB(volume), voxels, sizeof voxels);
     generate_mips(u, volume); end_upload(u);
-    Readback *volume_read = readback_image(g, SUB_MIP(volume, 2, 1));
+    Readback *volume_read = readback_image_sync(g, SUB_MIP(volume, 2, 1));
     assert(volume_read && readback_data(g, volume_read).size == 4 &&
         !memcmp(readback_data(g, volume_read).data, voxels, 4));
     readback_destroy(g, volume_read); image_destroy(g, volume);
@@ -2706,19 +2709,19 @@ int main(void) {
     assert(HANDLE_VALID(depth_image));
     float depth_values[16]; for (unsigned i = 0; i < 16; ++i) depth_values[i] = .25f;
     u = begin_upload(g); assert(u); upload_image(u, SUB(depth_image), depth_values, sizeof depth_values); end_upload(u);
-    Readback *depth_read = readback_image(g, SUB(depth_image));
+    Readback *depth_read = readback_image_sync(g, SUB(depth_image));
     assert(depth_read && readback_data(g, depth_read).size == sizeof depth_values &&
         !memcmp(readback_data(g, depth_read).data, depth_values, sizeof depth_values));
     readback_destroy(g, depth_read); image_destroy(g, depth_image);
     Image from_bytes = image_from_bytes(g, 4, 4, FMT_RGBA8_UNORM, solid, sizeof solid);
     assert(HANDLE_VALID(from_bytes));
-    Readback *from_read = readback_image(g, SUB(from_bytes));
+    Readback *from_read = readback_image_sync(g, SUB(from_bytes));
     assert(from_read && !memcmp(readback_data(g, from_read).data, solid, sizeof solid));
     readback_destroy(g, from_read); image_destroy(g, from_bytes);
-    Readback *first = readback_buffer(g, staging);
-    Readback *second = readback_buffer(g, staging);
+    Readback *first = readback_buffer_sync(g, staging);
+    Readback *second = readback_buffer_sync(g, staging);
     assert(first && second);
-    readback_destroy(g, first); assert(readback_ready(g, second));
+    readback_destroy(g, first);
     Image image = image_color(g, 16, 16, FMT_RGBA8_UNORM); assert(HANDLE_VALID(image));
     Sampler sampler = sampler_linear_clamp(g); assert(HANDLE_VALID(sampler));
     sampler_destroy(g, sampler); image_destroy(g, image);
@@ -2743,19 +2746,19 @@ int main(void) {
     uint32_t push_value = 42;
     draw(pass, (DataSpan){.data = &push_value, .size = sizeof push_value}, 3, 1);
     end_pass(pass);
-    Readback *render = readback_image(g, SUB(target)); assert(render);
+    Readback *render = readback_image_sync(g, SUB(target)); assert(render);
     const unsigned char *rendered = readback_data(g, render).data;
     for (uint32_t i = 0; i < 64; ++i)
         assert(rendered[4*i] == 255 && rendered[4*i+1] == 0 && rendered[4*i+2] == 0 && rendered[4*i+3] == 255);
     readback_destroy(g, render);
     pass_desc.colors[0] = attach_keep(target); pass_desc.depth = attach_keep(depth_target);
     pass = begin_pass(g, &pass_desc); assert(pass); end_pass(pass);
-    render = readback_image(g, SUB(target)); assert(render);
+    render = readback_image_sync(g, SUB(target)); assert(render);
     rendered = readback_data(g, render).data; assert(rendered[0] == 255 && rendered[1] == 0);
     readback_destroy(g, render);
     pass_desc.colors[0] = attach_transient(target, 0, 0, 0, 1);
     pass = begin_pass(g, &pass_desc); assert(pass); end_pass(pass);
-    assert(!readback_image(g, SUB(target)));
+    assert(!readback_image_sync(g, SUB(target)));
     pass_desc.colors[0] = attach_keep(target);
     assert(!begin_pass(g, &pass_desc));
     image_destroy(g, depth_target); image_destroy(g, target); pipe_destroy(g, pipeline);
@@ -2778,7 +2781,7 @@ int main(void) {
     bind_storage_buffer(storage_pass, left); dispatch(storage_pass, SPAN_NIL, 16, 1, 1);
     dispatch(storage_pass, SPAN_NIL, 16, 1, 1);
     bind_storage_buffer(storage_pass, right); dispatch(storage_pass, SPAN_NIL, 16, 1, 1); end_pass(storage_pass);
-    Readback *storage_left = readback_buffer(g, left), *storage_right = readback_buffer(g, right);
+    Readback *storage_left = readback_buffer_sync(g, left), *storage_right = readback_buffer_sync(g, right);
     assert(storage_left && storage_right);
     const uint32_t *left_values = readback_data(g, storage_left).data;
     const uint32_t *right_values = readback_data(g, storage_right).data;
@@ -2809,7 +2812,7 @@ int main(void) {
     bind_storage_image(image_pass, SUB(outputs[0])); dispatch(image_pass, SPAN_NIL, 4, 4, 1);
     bind_storage_image(image_pass, SUB(outputs[1])); dispatch(image_pass, SPAN_NIL, 4, 4, 1); end_pass(image_pass);
     for (uint32_t i = 0; i < 2; ++i) {
-        Readback *copy = readback_image(g, SUB(outputs[i]));
+        Readback *copy = readback_image_sync(g, SUB(outputs[i]));
         assert(copy && readback_data(g, copy).size == sizeof pixels && !memcmp(readback_data(g, copy).data, pixels, sizeof pixels));
         readback_destroy(g, copy); image_destroy(g, outputs[i]);
     }
@@ -2838,7 +2841,7 @@ int main(void) {
             .width = 8, .height = 8, .color_count = 1, .colors = {attachment}};
         Pass *mv_pass = begin_pass(g, &mv_desc); assert(mv_pass); draw(mv_pass, SPAN_NIL, 3, 1); end_pass(mv_pass);
         for (uint32_t layer = 0; layer < 3; ++layer) {
-            Readback *mv_read = readback_image(g, SUB_LAYERS(mv_image, layer, 1)); assert(mv_read);
+            Readback *mv_read = readback_image_sync(g, SUB_LAYERS(mv_image, layer, 1)); assert(mv_read);
             const uint8_t *v = readback_data(g, mv_read).data;
             for (uint32_t i = 0; i < 64; ++i) {
                 assert(v[i*4] == (layer == 0 ? 255 : 0));
@@ -3034,7 +3037,7 @@ Image image_from_bytes(Gpu *g, uint32_t w, uint32_t h, Format format, const void
     if (!ok) { image_destroy(g, img); return IMAGE_NIL; }
     return img;
 }
-Readback *readback_image(Gpu *g, ImageSub src) {
+Readback *readback_image_sync(Gpu *g, ImageSub src) {
     if (!g || g->active_pass || g->upload_open) { fail(g, "cannot read image in an active scope"); return NULL; }
     uint32_t width, height; size_t bytes;
     ImageSlot *image = transfer_image(g, src, IMG_XFER_SRC, &width, &height, &bytes);
@@ -3942,7 +3945,7 @@ static bool track_attachment_layers(Pass *p, ImageSlot *image, ImageSub sub, uin
     for (uint32_t layer = 0; layer < span; ++layer) {
         bool selected = !mask || (mask & (1u << layer));
         ImageState *state = &image->states[(size_t)(sub.layer + layer) * image->mips + sub.mip];
-        if (selected && require_defined && !state->defined) { fail(p->gpu, "LOAD requires preserved attachment contents"); return false; }
+        if (selected && require_defined && !state->defined) { fail(p->gpu, "VM_LOAD requires preserved attachment contents"); return false; }
         for (uint32_t j = 0; j < p->tracked_count; ++j)
             if (p->tracked_states[j] == state) { fail(p->gpu, "duplicate attachment subresource"); return false; }
         if (p->tracked_count >= 256 || *barrier_count >= 256) { fail(p->gpu, "attachment tracking capacity exceeded"); return false; }
@@ -4051,19 +4054,19 @@ static Pass *begin_graphics_pass(Gpu *g, const PassDesc *d) {
             sub.mip_count > 1 || (sub.layer_count ? sub.layer_count : 1) < view_span ||
             view_span > s->layers - sub.layer ||
             (!format.view_mask && sub.layer_count > 1) ||
-            (attach->read_only && (!is_depth || attach->load != LOAD || d->state.depth_write ||
+            (attach->read_only && (!is_depth || attach->load != VM_LOAD || d->state.depth_write ||
              (p->subpass_count > 1 && format.depth_read_only_mask != ((1u << p->subpass_count) - 1u)))) ||
             (is_depth && HANDLE_VALID(attach->resolve.image) &&
              (d->state.samples == SC_1 || (attach->resolve_mode != RESOLVE_SAMPLE_0 && attach->resolve_mode != RESOLVE_AVERAGE))) ||
             (!is_depth && HANDLE_VALID(attach->resolve.image) &&
              (d->state.samples == SC_1 || attach->resolve_mode != RESOLVE_AVERAGE)) ||
             (!HANDLE_VALID(attach->resolve.image) && attach->resolve_mode != RESOLVE_NONE) ||
-            attach->load < LOAD || attach->load > DONT_CARE ||
-            attach->store < STORE || attach->store > STORE_DISCARD ||
-            (attach->store == STORE && !s->swapchain_image && !(s->usage & (IMG_SAMPLED | IMG_INPUT_ATTACH)))) {
+            attach->load < VM_LOAD || attach->load > VM_DONT_CARE ||
+            attach->store < VM_STORE || attach->store > VM_STORE_DISCARD ||
+            (attach->store == VM_STORE && !s->swapchain_image && !(s->usage & (IMG_SAMPLED | IMG_INPUT_ATTACH)))) {
             fail(g, "unsupported graphics attachment"); goto bad;
         }
-        if (is_depth && attach->load == CLEAR &&
+        if (is_depth && attach->load == VM_CLEAR &&
             (!(attach->clear[0] >= 0.0f) || !(attach->clear[0] <= 1.0f))) {
             fail(g, "invalid depth clear value"); goto bad;
         }
@@ -4076,7 +4079,7 @@ static Pass *begin_graphics_pass(Gpu *g, const PassDesc *d) {
         VkImageLayout attachment_layout = is_depth ?
             (attach->read_only ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) :
             VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        VkImageLayout final_layout = attach->store == STORE
+        VkImageLayout final_layout = attach->store == VM_STORE
             ? (s->swapchain_image ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR :
                 (is_depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL))
             : attachment_layout;
@@ -4096,7 +4099,7 @@ static Pass *begin_graphics_pass(Gpu *g, const PassDesc *d) {
             : VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
         VkAccessFlags2 dst_access = is_depth ?
             (attach->read_only ? (VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
-                ((attach->store == STORE_DISCARD || g->api_version < VK_API_VERSION_1_3 || split_storage) ? VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT : 0)) :
+                ((attach->store == VM_STORE_DISCARD || g->api_version < VK_API_VERSION_1_3 || split_storage) ? VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT : 0)) :
                 VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT) : VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
         if (is_depth && format.depth_resolve_mode != RESOLVE_NONE) {
             dst_stage |= VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -4112,15 +4115,15 @@ static Pass *begin_graphics_pass(Gpu *g, const PassDesc *d) {
                 dst_access |= VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
             }
         }
-        if (attach->load == LOAD) dst_access |= is_depth ? VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT : VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT;
+        if (attach->load == VM_LOAD) dst_access |= is_depth ? VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT : VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT;
         VkImageMemoryBarrier2 barrier = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
             .dstStageMask = dst_stage, .dstAccessMask = dst_access, .newLayout = attachment_layout,
             .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
             .image = s->image, .subresourceRange = {aspect, sub.mip, 1, sub.layer, 1} };
-        VkAttachmentLoadOp load = attach->load == LOAD ? VK_ATTACHMENT_LOAD_OP_LOAD :
-            attach->load == CLEAR ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        VkAttachmentLoadOp load = attach->load == VM_LOAD ? VK_ATTACHMENT_LOAD_OP_LOAD :
+            attach->load == VM_CLEAR ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
         VkAttachmentStoreOp store = split_storage ? VK_ATTACHMENT_STORE_OP_STORE :
-            attach->store == STORE_DISCARD ? VK_ATTACHMENT_STORE_OP_DONT_CARE :
+            attach->store == VM_STORE_DISCARD ? VK_ATTACHMENT_STORE_OP_DONT_CARE :
             attach->read_only && g->api_version >= VK_API_VERSION_1_3 ? VK_ATTACHMENT_STORE_OP_NONE : VK_ATTACHMENT_STORE_OP_STORE;
         attachments[i] = (VkAttachmentDescription){ .format = image_format(s->format), .samples = (VkSampleCountFlagBits)s->samples,
             .loadOp = load, .storeOp = store, .stencilLoadOp = is_depth ? load : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
@@ -4135,10 +4138,10 @@ static Pass *begin_graphics_pass(Gpu *g, const PassDesc *d) {
         ImageState final_state = {final_layout, dst_stage,
             attach->read_only ? dst_access : (is_depth ? (VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
                 (format.depth_resolve_mode != RESOLVE_NONE ? VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT : 0)) : VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT),
-            attach->store != STORE_DISCARD && (attach->load == LOAD ||
-                (attach->load == CLEAR && d->width == width && d->height == height))};
+            attach->store != VM_STORE_DISCARD && (attach->load == VM_LOAD ||
+                (attach->load == VM_CLEAR && d->width == width && d->height == height))};
         if (!track_attachment_layers(p, s, sub, format.view_mask, barrier, final_state,
-                attach->load == LOAD, barriers, &barrier_count, i)) goto bad;
+                attach->load == VM_LOAD, barriers, &barrier_count, i)) goto bad;
     }
     for (uint32_t i = 0; i < d->color_count; ++i) {
         const Attach *attach = &d->colors[i]; ImageSub sub = attach->resolve;
@@ -4182,7 +4185,7 @@ static Pass *begin_graphics_pass(Gpu *g, const PassDesc *d) {
         resolves[i] = (VkAttachmentReference){count, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
         ImageState final_state = { final_layout, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
             VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, d->width == width && d->height == height &&
-            (attach->load == LOAD || attach->load == CLEAR) };
+            (attach->load == VM_LOAD || attach->load == VM_CLEAR) };
         if (!track_attachment_layers(p, s, sub, format.view_mask, barrier, final_state, false,
                 barriers, &barrier_count, count)) goto bad;
         ++count; any_resolve = true;
@@ -4226,7 +4229,7 @@ static Pass *begin_graphics_pass(Gpu *g, const PassDesc *d) {
             .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE,
             .initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, .finalLayout = final_layout};
         ImageState final_state = {final_layout, stages, depth_write,
-            d->width == width && d->height == height && (d->depth.load == LOAD || d->depth.load == CLEAR)};
+            d->width == width && d->height == height && (d->depth.load == VM_LOAD || d->depth.load == VM_CLEAR)};
         if (!track_attachment_layers(p, s, sub, format.view_mask, barrier, final_state, false,
                 barriers, &barrier_count, count)) goto bad;
         ++count;
@@ -4915,13 +4918,14 @@ bool gpu_resume(Gpu *g, VkSurfaceKHR surface, uint32_t width, uint32_t height) {
     if (!g || !width || !height) { fail(g, "invalid resume dimensions"); return false; }
     g->info.width = width; g->info.height = height; return gpu_set_surface(g, surface);
 }
-void gpu_resize(Gpu *g, uint32_t width, uint32_t height) {
+bool gpu_resize(Gpu *g, uint32_t width, uint32_t height) {
     if (!g || !width || !height || g->active_pass || g->upload_open || g->frame_active) {
-        fail(g, "invalid resize or active scope"); return;
+        fail(g, "invalid resize or active scope"); return false;
     }
     g->info.width = width; g->info.height = height;
-    if (g->surface) (void)swapchain_create(g);
-    else if (wait_and_retire(g)) (void)resize_frame_images(g);
+    if (g->surface) return swapchain_create(g);
+    if (!wait_and_retire(g)) return false;
+    return resize_frame_images(g);
 }
 bool frame_begin(Gpu *g) {
     if (!g || !g->swapchain || g->frame_active || g->active_pass || g->upload_open || g->profile_depth) {

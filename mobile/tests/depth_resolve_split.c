@@ -21,7 +21,7 @@ int main(int argc, char **argv) {
         .buffer_count=1,.buffers={use_storage_buffer(RANGE(dummy,64),ACC_WRITE,STAGE_VERTEX)}};
     Pass *p=begin_pass(g,&desc); if(!p) { puts(gpu_error(g)); return 1; }
     draw(p,SPAN_NIL,3,1); draw(p,SPAN_NIL,3,1); next_subpass(p); draw(p,SPAN_NIL,3,1); draw(p,SPAN_NIL,3,1); end_pass(p);
-    Readback *rb=readback_image(g,SUB(out)); if(!rb){puts(gpu_error(g));return 2;}
+    Readback *rb=readback_image_sync(g,SUB(out)); if(!rb){puts(gpu_error(g));return 2;}
     const float *pixels=readback_data(g,rb).data;
     for(unsigned i=0;i<64;i++) if(pixels[i]!=0.0f) {fprintf(stderr,"depth %u: %f\n",i,pixels[i]);return 3;}
     readback_destroy(g,rb); image_destroy(g,ms); image_destroy(g,out); buffer_destroy(g,dummy);

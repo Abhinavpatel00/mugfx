@@ -34,7 +34,7 @@ int main(int argc, char **argv) {
     d.buffers[0] = use_storage_buffer(all, ACC_RW, STAGE_COMPUTE); d.buffer_count = 1;
     p = begin_pass(g, &d); assert(p); bind_storage_buffer(p, all);
     dispatch_indirect(p, BYTE_SPAN(mode), args); end_pass(p);
-    Readback *r = readback_buffer(g, all); assert(r);
+    Readback *r = readback_buffer_sync(g, all); assert(r);
     const uint32_t *v = readback_data(g, r).data;
     if (v[0] != 1 || v[1] != 1 || v[2] != 1 || v[3] != 5) {
         fprintf(stderr, "bad results: %u %u %u %u\n", v[0], v[1], v[2], v[3]); return 1;

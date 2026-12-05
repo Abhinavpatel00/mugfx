@@ -104,7 +104,7 @@ int main(int argc, char **argv) {
     xcb_configure_window(connection, window, XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT, dimensions);
     xcb_get_geometry_reply_t *geometry = xcb_get_geometry_reply(connection, xcb_get_geometry(connection, window), NULL);
     assert(geometry && geometry->width == 80 && geometry->height == 48); free(geometry);
-    gpu_resize(g, 80, 48);
+    assert(gpu_resize(g, 80, 48));
     GpuInfo info = gpu_info(g); assert(info.width == 80 && info.height == 48);
     assert(idle_count > before_resize && events[old_image_fb].destroyed && events[swap_fb].destroyed);
     assert(events[old_image_fb].idle_at_destroy > before_resize && events[swap_fb].idle_at_destroy > before_resize);
@@ -121,7 +121,7 @@ int main(int argc, char **argv) {
     p = begin_pass(g, &d); assert(p); end_pass(p);
     assert(event_count == resized_swap_fb + 1 && events[resized_swap_fb].width == 80 && events[resized_swap_fb].height == 48);
     frame_end(g);
-    Readback *rb = readback_image(g, SUB(image)); assert(rb);
+    Readback *rb = readback_image_sync(g, SUB(image)); assert(rb);
     DataSpan data = readback_data(g, rb); assert(data.size == 80 * 48 * 4);
     const uint8_t *pixels = data.data;
     for (unsigned i = 0; i < 80 * 48; ++i)

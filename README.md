@@ -100,3 +100,4 @@ Vendored build-time dependencies stay under `desktop/external/` and
   barrier/tracker helpers). It is not part of the library build.
 - `AGENTS.md` (repository root) and `desktop/AGENTS.md` describe the C style
   rules used throughout.
+# latextemp

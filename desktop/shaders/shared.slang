@@ -12,8 +12,8 @@
 #ifndef TOON_SHARED_SLANG
 #define TOON_SHARED_SLANG
 
-#include "../external/mu_lib/mu/shaders/common.slang"
-#include "../external/mu_lib/mu/shaders/dispatch.slang"
+#include "../../mu_lib/mu/shaders/common.slang"
+#include "../../mu_lib/mu/shaders/dispatch.slang"
 
 [[vk::binding(0, 0)]] Texture2D         g_textures[];
 [[vk::binding(1, 0)]] SamplerState      g_samplers[];

@@ -799,6 +799,44 @@ static inline BufferUse use_rw(Range range) {
 Pass *begin_pass(Gpu *g, const PassDesc *desc);
 void end_pass(Pass *p);
 
+// Explicit command-buffer & manual-barrier HAL (zero implicit barriers).
+typedef struct GpuCmd GpuCmd;
+
+typedef struct GpuRenderPassAttach {
+    ImageSub      image;
+    ImageSub      resolve;
+    uint8_t       resolve_mode;
+    Load          load;
+    Store         store;
+    VkImageLayout layout;
+    VkImageLayout resolve_layout;
+    float         clear[4];
+    bool          read_only;
+} GpuRenderPassAttach;
+
+typedef struct GpuRenderPassDesc {
+    const char         *name;
+    uint32_t            width, height;
+    GpuRenderPassAttach colors[MAX_COLOR_ATTACHMENTS];
+    uint32_t            color_count;
+    GpuRenderPassAttach depth;
+    bool                has_depth;
+    uint32_t            view_mask;
+} GpuRenderPassDesc;
+
+GpuCmd  *gpu_cmd_begin(Gpu *g);
+void     gpu_cmd_barrier(GpuCmd *cmd, const VkDependencyInfo *dep);
+Pass    *gpu_cmd_begin_graphics(GpuCmd *cmd, const GpuRenderPassDesc *desc);
+void     gpu_cmd_end_graphics(GpuCmd *cmd, Pass *p);
+Pass    *gpu_cmd_begin_compute(GpuCmd *cmd, Pipe pipe);
+void     gpu_cmd_end_compute(GpuCmd *cmd, Pass *p);
+bool     gpu_cmd_end_and_submit(Gpu *g, GpuCmd *cmd);
+VkImage  gpu_raw_image(const Gpu *g, Image img);
+VkBuffer gpu_raw_buffer(const Gpu *g, Buffer b);
+uint32_t gpu_image_mips(const Gpu *g, Image img);
+void     gpu_mark_image_layout(Gpu *g, Image img, VkImageLayout layout,
+                               VkPipelineStageFlags2 stages, VkAccessFlags2 access);
+
 // Change pipeline/state within an active pass.
 void bind_pipe(Pass *p, Pipe pipe);
 void set_state(Pass *p, DrawState state);

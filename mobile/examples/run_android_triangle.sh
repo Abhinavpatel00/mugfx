@@ -37,7 +37,7 @@ fi
 "$CC" -O2 -g -std=c11 -fPIC -c "$GLUE/android_native_app_glue.c" -I"$GLUE" -o "$tmp/glue.o"
 "$CC" -O2 -g -std=c11 -Wall -Wextra -Werror -fPIC -shared \
     -DVK_USE_PLATFORM_ANDROID_KHR $EXTRA_DEFS \
-    -I. -I"$tmp" -I../desktop/external/vulkan/include -I../desktop/external/mu_lib -I"$GLUE" \
+    -I. -I"$tmp" -I../desktop/external/vulkan/include -I../mu_lib -I"$GLUE" \
     vk_mobile.c fg_mobile.c examples/android_triangle.c "$tmp/glue.o" \
     -o "$tmp/apk/lib/arm64-v8a/libtriangle_mobile.so" \
     -Wl,-u,ANativeActivity_onCreate -lvulkan -landroid -llog -lm

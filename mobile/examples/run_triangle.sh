@@ -9,7 +9,7 @@ glslangValidator -V examples/triangle.vert -o "$tmp/vs.spv" >/dev/null
 glslangValidator -V examples/triangle.frag -o "$tmp/fs.spv" >/dev/null
 
 cc -O2 -g -std=c11 -Wall -Wextra -Werror \
-    -I. -I../desktop/external/vulkan/include -I../desktop/external/mu_lib \
+    -I. -I../desktop/external/vulkan/include -I../mu_lib \
     vk_mobile.c fg_mobile.c examples/triangle.c \
     -o "$tmp/triangle_mobile" -lvulkan -lglfw -lm
 

@@ -6204,6 +6204,12 @@ void next_subpass(Pass *p) {
     PassFormat format = p->format;
     format.subpass_index = (uint8_t)index;
     format.input_attachment_mask = format.subpass_input_masks[index];
+    if (p->manual_mode && !HANDLE_VALID(next.pipe)) {
+        vkCmdNextSubpass(p->command, VK_SUBPASS_CONTENTS_INLINE);
+        p->subpass_index = index; p->subpass_first_draw = p->draws;
+        p->pipe = PIPE_NIL; p->state = (DrawState){ .samples = p->state.samples }; p->format = format;
+        return;
+    }
     PipeSlot *slot = pipe_slot(p->gpu, next.pipe);
     VkPipeline pipeline = slot && slot->graphics ? find_pipeline_variant(p->gpu, slot, next.pipe, next.state, format) : VK_NULL_HANDLE;
     if (!pipeline || ((p->depth_read_only || (format.depth_read_only_mask & (1u << index))) && next.state.depth_write)) { fail(p->gpu, "next subpass pipeline variant not warmed or writes read-only depth"); p->failed = true; return; }
@@ -6596,6 +6602,11 @@ VkBuffer gpu_raw_buffer(const Gpu *g, Buffer b) {
     if (!g || !b.index || b.index >= BUFFER_CAPACITY) return VK_NULL_HANDLE;
     const BufferSlot *s = &g->buffers[b.index];
     return s->buffer && s->generation == b.gen ? s->buffer : VK_NULL_HANDLE;
+}
+uint32_t gpu_image_mips(const Gpu *g, Image img) {
+    if (!g || !img.index || img.index >= IMAGE_CAPACITY) return 1u;
+    const ImageSlot *s = &g->images[img.index];
+    return s->image && s->generation == img.gen && s->mips ? s->mips : 1u;
 }
 void gpu_mark_image_layout(Gpu *g, Image img, VkImageLayout layout,
                            VkPipelineStageFlags2 stages, VkAccessFlags2 access) {

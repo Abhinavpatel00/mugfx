@@ -65,6 +65,9 @@ toon: build/main.o build/platform.o build/vk.o build/mu.o $(GLFW_OBJ)
 smoke: build/smoke.o build/vk.o build/mu.o
 	$(CC) $^ -o $@ $(LIBS)
 
+fg_test: build/fg_test.o build/fg.o build/vk.o build/mu.o
+	$(CC) $^ -o $@ $(LIBS)
+
 build/main.o: main.c Makefile | build
 	$(CC) $(CFLAGS) $(WARN) $(INCLUDE) $(DEPEND) -c $< -o $@
 
@@ -74,10 +77,16 @@ build/platform.o: platform.c Makefile build/window-system
 build/vk.o: vk.c Makefile | build
 	$(CC) $(CFLAGS) $(WARN) $(INCLUDE) $(DEPEND) -c $< -o $@
 
+build/fg.o: fg.c fg.h vk.h Makefile | build
+	$(CC) $(CFLAGS) $(WARN) $(INCLUDE) $(DEPEND) -c $< -o $@
+
+build/fg_test.o: tests/fg_test.c Makefile | build
+	$(CC) $(CFLAGS) $(WARN) $(INCLUDE) $(DEPEND) -c $< -o $@
+
 build/smoke.o: tests/smoke.c Makefile | build
 	$(CC) $(CFLAGS) $(WARN) $(INCLUDE) $(DEPEND) -c $< -o $@
 
-build/mu.o: external/mu_lib/mu.c Makefile | build
+build/mu.o: ../mu_lib/mu.c Makefile | build
 	$(CC) $(CFLAGS) $(WARN) $(DEPEND) -c $< -o $@
 
 # third-party code: built as its authors build it, without our warning set

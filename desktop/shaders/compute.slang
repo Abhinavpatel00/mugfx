@@ -5,8 +5,8 @@
  *    cs_petals  every frame: advances the petals in place in the device arena.
  *               The scene pass then draws them from the same bytes.
  * ==========================================================================*/
-#include "../external/mu_lib/mu/shaders/common.slang"
-#include "../external/mu_lib/mu/shaders/noise.slang"
+#include "../../mu_lib/mu/shaders/common.slang"
+#include "../../mu_lib/mu/shaders/noise.slang"
 
 [[vk::binding(2, 0)]] [[vk::image_format("rgba8")]] RWTexture2D<float4> g_storage[];
 [[vk::binding(3, 0)]] RWByteAddressBuffer g_data;

@@ -17,7 +17,7 @@ assert test.count('#include "../vk_mobile.c"')==1
 open(out+'/forced-test.c','w').write(test.replace('#include "../vk_mobile.c"','#include "'+out+'/forced11.c"'))
 PY
 for src in tests/android_ycbcr_fake.c "$tmp/forced-test.c"; do
-    cc -std=c11 -Wall -Wextra -Werror -I. -I../desktop/external/vulkan/include -I../desktop/external/mu_lib "$src" \
+    cc -std=c11 -Wall -Wextra -Werror -I. -I../desktop/external/vulkan/include -I../mu_lib "$src" \
         -l:libvulkan.so.1 -lm -o "$tmp/test"
     VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT \
         "$tmp/test" >"$tmp/log" 2>&1 || { cat "$tmp/log"; exit 1; }
@@ -25,7 +25,7 @@ for src in tests/android_ycbcr_fake.c "$tmp/forced-test.c"; do
     if grep -E -i 'validation error|SYNC-HAZARD|VUID-' "$tmp/log"; then exit 1; fi
 done
 
-cc -std=c11 -Wall -Wextra -Werror -I. -I../desktop/external/vulkan/include -I../desktop/external/mu_lib tests/android_import_negative.c \
+cc -std=c11 -Wall -Wextra -Werror -I. -I../desktop/external/vulkan/include -I../mu_lib tests/android_import_negative.c \
     -l:libvulkan.so.1 -lm -o "$tmp/test-negative"
 VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT \
     "$tmp/test-negative" >"$tmp/log" 2>&1 || { cat "$tmp/log"; exit 1; }

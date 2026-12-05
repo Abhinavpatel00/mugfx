@@ -52,7 +52,7 @@ def main():
     for tool in (cc[0], 'glslangValidator', 'spirv-val', 'strip'):
         if not shutil.which(tool): raise RuntimeError(f'missing required tool: {tool}')
     flags = ['-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-I.',
-             '-I../desktop/external/vulkan/include', '-I../desktop/external/mu_lib']
+             '-I../desktop/external/vulkan/include', '-I../mu_lib']
     env = os.environ.copy()
     env.pop('VK_INSTANCE_LAYERS', None); env.pop('VK_LAYER_ENABLES', None)
     # For Mesa, prevent persistent disk-cache hits; other drivers may ignore it.

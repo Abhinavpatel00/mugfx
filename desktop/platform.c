@@ -33,9 +33,9 @@
  * Not forwarded yet: gamepads, text entry, and keys GLFW has no token for.
  */
 
-#include "external/mu_lib/mu/mu_macros.h" /* first: owns the POSIX feature test */
-#include "external/mu_lib/mu/mu_input.h"
-#include "external/mu_lib/mu/mu_time.h"
+#include "../mu_lib/mu/mu_macros.h" /* first: owns the POSIX feature test */
+#include "../mu_lib/mu/mu_input.h"
+#include "../mu_lib/mu/mu_time.h"
 
 #include "platform.h"
 

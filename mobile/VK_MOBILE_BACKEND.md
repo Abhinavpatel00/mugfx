@@ -13,7 +13,7 @@ For this workspace on Linux:
 
 ```sh
 cc -std=c11 -O2 -Wall -Wextra -Werror \
-  -I. -I../desktop/external/vulkan/include -I../desktop/external/mu_lib \
+  -I. -I../desktop/external/vulkan/include -I../mu_lib \
   -c vk_mobile.c -o vk_mobile.o
 # Link vk_mobile.o and your application with the Vulkan loader and -lm.
 ```

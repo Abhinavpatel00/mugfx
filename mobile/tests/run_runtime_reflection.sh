@@ -119,7 +119,7 @@ glslangValidator -V --target-env vulkan1.1 --source-entrypoint main -e other \
     tests/async_frame.comp -o "$tmp/other.spv" >/dev/null
 spirv-link --target-env vulkan1.1 "$tmp/other.spv" "$tmp/binding.spv" -o "$tmp/multi.spv"
 spirv-val --target-env vulkan1.1 "$tmp/multi.spv"
-$CC -std=c11 -O2 -Wall -Wextra -Werror -I. -I../desktop/external/vulkan/include -I../desktop/external/mu_lib \
+$CC -std=c11 -O2 -Wall -Wextra -Werror -I. -I../desktop/external/vulkan/include -I../mu_lib \
     tests/runtime_reflection_unit.c external/spirv-reflect/spirv_reflect.c -l:libvulkan.so.1 -lm -o "$tmp/unit"
 "$tmp/unit" "$tmp/runtime.spv" "$tmp/fixed.spv" "$tmp/int64.spv"
 python3 - "$tmp/forced11.c" <<'PY'
@@ -131,7 +131,7 @@ open(sys.argv[1], 'w').write(src.replace(old, 'uint32_t instance_version = VK_AP
 PY
 for src in vk_mobile.c "$tmp/forced11.c"; do
     $CC -std=c11 -O2 -Wall -Wextra -Werror -DVK_MOBILE_WITH_SPIRV_REFLECT \
-       -I. -I../desktop/external/vulkan/include -I../desktop/external/mu_lib \
+       -I. -I../desktop/external/vulkan/include -I../mu_lib \
        "$src" external/spirv-reflect/spirv_reflect.c tests/runtime_reflection.c \
        -Wl,--wrap=vkCreateShaderModule -Wl,--wrap=vkCreateComputePipelines -Wl,--wrap=vkCreateGraphicsPipelines \
        -l:libvulkan.so.1 -lm -o "$tmp/test"

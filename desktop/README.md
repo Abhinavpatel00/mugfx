@@ -64,7 +64,7 @@ rebuilds for X11. It sets two compile flags:
 ### Shaders
 
 The shaders are Slang (`shaders/*.slang`, sharing helpers from
-`external/mu_lib/mu/shaders`). `shader_load` compiles an entry point with
+`../mu_lib/mu/shaders`). `shader_load` compiles an entry point with
 `slangc` (or `$SLANGC`) into a `.spv` next to the source, and again whenever a
 `.slang` file in that directory is newer. The compiled `.spv` files are checked
 in, so the demo runs without Slang installed; it then says once that edits to

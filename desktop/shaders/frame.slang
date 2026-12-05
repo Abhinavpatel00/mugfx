@@ -13,8 +13,8 @@
  *  the edge pixel: a line with a smooth outer contour and no stair steps.
  * ==========================================================================*/
 #include "shared.slang"
-#include "../external/mu_lib/mu/shaders/post.slang"
-#include "../external/mu_lib/mu/shaders/format.slang"
+#include "../../mu_lib/mu/shaders/post.slang"
+#include "../../mu_lib/mu/shaders/format.slang"
 
 struct FramePush
 {

@@ -2,7 +2,7 @@
 
 A design and evidence document for taking the `mu_new` Vulkan layer (`vk.h`, `vk.c`, 3,576 line
 backend) to Android. Written against the code in this repository at `a79cc93`, in its own style
-rules (`AGENTS.md`, `external/mu_lib/AGENTS.md`), and against Mesa's own source as the model of what
+rules (`AGENTS.md`, `../mu_lib/AGENTS.md`), and against Mesa's own source as the model of what
 a driver does with the API you hand it.
 
 Everything here is either (a) a spec/`VkPhysicalDeviceLimits` fact, (b) a vendor-documented hardware
@@ -865,7 +865,7 @@ The order matters: stage 0 costs a day and prevents stages 2–4 from being writ
   revises for mobile (§4.1, decision 11).
 - `graphics_finding/skills/vulkan-opt/OPTIMIZATION-CATALOG.md` — the pass/bandwidth budget rows are
   the desktop half of §3.
-- `external/mu_lib/AGENTS.md` — the style this document writes in.
+- `../mu_lib/AGENTS.md` — the style this document writes in.
 
 **Mesa** (paths as of the tree cloned for this document)
 - `src/freedreno/vulkan/tu_pass.cc:906` `tu_render_pass_bandwidth_config` — gmem vs sysmem bytes.

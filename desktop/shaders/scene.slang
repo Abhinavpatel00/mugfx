@@ -12,9 +12,9 @@
  *  close and aliases far away.
  * ==========================================================================*/
 #include "shared.slang"
-#include "../external/mu_lib/mu/shaders/toon.slang"
-#include "../external/mu_lib/mu/shaders/shadows.slang"
-#include "../external/mu_lib/mu/shaders/noise.slang"
+#include "../../mu_lib/mu/shaders/toon.slang"
+#include "../../mu_lib/mu/shaders/shadows.slang"
+#include "../../mu_lib/mu/shaders/noise.slang"
 
 struct ScenePush
 {

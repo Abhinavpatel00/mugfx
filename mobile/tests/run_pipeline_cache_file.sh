@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 CC=${CC:-cc}
-INC='-I. -I../desktop/external/vulkan/include -I../desktop/external/mu_lib'
+INC='-I. -I../desktop/external/vulkan/include -I../mu_lib'
 $CC -std=c11 -O2 -Wall -Wextra -Werror $INC tests/pipeline_cache_file_unit.c \
   -Wl,--wrap=read -Wl,--wrap=write -Wl,--wrap=fsync -Wl,--wrap=rename -o "$tmp/unit"
 "$tmp/unit"

@@ -105,53 +105,57 @@ int main(int argc, char **argv) {
 
     Fg *fg = fg_create(g);
     assert(fg);
-    fg_begin(fg);
-
-    FgImage dead_img = fg_transient_image(fg, &(ImageDesc){
-        .width = 4, .height = 4, .format = FMT_RGBA8_UNORM, .usage = IMG_ATTACH | IMG_SAMPLED
-    });
-    FgImage fg_color = fg_transient_image(fg, &(ImageDesc){
-        .width = 4, .height = 4, .format = FMT_RGBA8_UNORM, .usage = IMG_ATTACH | IMG_SAMPLED
-    });
-    FgImage fg_out_img = fg_import_image(fg, out_img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, false);
-    FgBuffer fg_out_buf = fg_import_buffer(fg, out_buf, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0);
-
-    bool dead_ran = false;
-    assert(fg_add_pass(fg, &(FgPassDesc){
-        .name = "dead_pass", .graphics = true, .width = 4, .height = 4,
-        .color_count = 1,
-        .colors = { { .image = dead_img, .load = VM_CLEAR, .clear = { 1, 0, 0, 1 } } },
-        .record = record_dead_pass, .user = &dead_ran
-    }));
-    assert(fg_add_pass(fg, &(FgPassDesc){
-        .name = "clear_pass", .graphics = true, .width = 4, .height = 4,
-        .color_count = 1,
-        .colors = { { .image = fg_color, .load = VM_CLEAR, .clear = { 0, 1, 0, 1 } } },
-        .record = record_clear_pass, .user = &gfx_pipe
-    }));
-
-    struct { ImageSub img; Range buf; } comp_ctx = {
-        .img = SUB(out_img), .buf = RANGE_AT(out_buf, 0, 64)
-    };
-    assert(fg_add_pass(fg, &(FgPassDesc){
-        .name = "compute_pass", .graphics = false, .compute_pipe = comp_pipe,
-        .image_count = 2,
-        .images = {
-            { .image = fg_color, .access = FG_READ_SAMPLED, .stages = STAGE_COMPUTE },
-            { .image = fg_out_img, .access = FG_WRITE_STORAGE, .stages = STAGE_COMPUTE }
-        },
-        .buffer_count = 1,
-        .buffers = { { .buffer = fg_out_buf, .access = FG_WRITE_STORAGE, .stages = STAGE_COMPUTE } },
-        .record = record_compute_pass, .user = &comp_ctx
-    }));
-
     FgStats stats = {0};
-    assert(fg_compile_and_execute(fg, &stats));
-    assert(!dead_ran);
-    assert(stats.passes_culled == 1 && stats.passes_submitted == 2);
-    printf("fg_mobile passed: submitted=%u culled=%u batches=%u img_barriers=%u buf_barriers=%u\n",
+    for (int f = 0; f < 2; ++f) {
+        fg_begin(fg);
+
+        FgImage dead_img = fg_transient_image(fg, &(ImageDesc){
+            .width = 4, .height = 4, .format = FMT_RGBA8_UNORM, .usage = IMG_ATTACH | IMG_SAMPLED
+        });
+        FgImage fg_color = fg_transient_image(fg, &(ImageDesc){
+            .width = 4, .height = 4, .format = FMT_RGBA8_UNORM, .usage = IMG_ATTACH | IMG_SAMPLED
+        });
+        FgImage fg_out_img = fg_import_image(fg, out_img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, false);
+        FgBuffer fg_out_buf = fg_import_buffer(fg, out_buf, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0);
+
+        bool dead_ran = false;
+        assert(fg_add_pass(fg, &(FgPassDesc){
+            .name = "dead_pass", .graphics = true, .width = 4, .height = 4,
+            .color_count = 1,
+            .colors = { { .image = dead_img, .load = VM_CLEAR, .clear = { 1, 0, 0, 1 } } },
+            .record = record_dead_pass, .user = &dead_ran
+        }));
+        assert(fg_add_pass(fg, &(FgPassDesc){
+            .name = "clear_pass", .graphics = true, .width = 4, .height = 4,
+            .color_count = 1,
+            .colors = { { .image = fg_color, .load = VM_CLEAR, .clear = { 0, 1, 0, 1 } } },
+            .record = record_clear_pass, .user = &gfx_pipe
+        }));
+
+        struct { ImageSub img; Range buf; } comp_ctx = {
+            .img = SUB(out_img), .buf = RANGE_AT(out_buf, 0, 64)
+        };
+        assert(fg_add_pass(fg, &(FgPassDesc){
+            .name = "compute_pass", .graphics = false, .compute_pipe = comp_pipe,
+            .image_count = 2,
+            .images = {
+                { .image = fg_color, .access = FG_READ_SAMPLED, .stages = STAGE_COMPUTE },
+                { .image = fg_out_img, .access = FG_WRITE_STORAGE, .stages = STAGE_COMPUTE }
+            },
+            .buffer_count = 1,
+            .buffers = { { .buffer = fg_out_buf, .access = FG_WRITE_STORAGE, .stages = STAGE_COMPUTE } },
+            .record = record_compute_pass, .user = &comp_ctx
+        }));
+
+        assert(fg_compile_and_execute(fg, &stats));
+        assert(!dead_ran);
+        assert(HANDLE_VALID(fg_image_handle(fg, fg_color)));
+        assert(stats.passes_culled == 1 && stats.passes_submitted == 2);
+        if (f > 0) assert(stats.transient_allocations == 0 && stats.transient_reuses >= 1);
+    }
+    printf("fg_mobile passed: submitted=%u culled=%u batches=%u img_barriers=%u buf_barriers=%u reuses=%u\n",
            stats.passes_submitted, stats.passes_culled, stats.barrier_batches,
-           stats.image_barriers, stats.buffer_barriers);
+           stats.image_barriers, stats.buffer_barriers, stats.transient_reuses);
 
     fg_destroy(fg);
     image_destroy(g, manual_img);

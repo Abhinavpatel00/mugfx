@@ -96,7 +96,7 @@ def main():
     if not cc or not shutil.which(cc[0]):
         raise RuntimeError('C compiler not found')
     flags = ['-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-I.',
-             '-I../desktop/external/vulkan/include', '-I../desktop/external/mu_lib']
+             '-I../desktop/external/vulkan/include', '-I../mu_lib']
     env = os.environ.copy()
     # Benchmark without validation: it can dominate measurements. Validate
     # each binary separately first, with the same workload and small counts.

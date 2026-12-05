@@ -16,7 +16,7 @@ open(sys.argv[1],'w').write(s.replace(old,'uint32_t instance_version = VK_API_VE
 PY
 for src in vk_mobile.c "$tmp/forced11.c"; do
     for test in mv_color_input_split mv_depth_input_split mv_color_resolve_split depth_resolve_split; do
-        cc -std=c11 -Wall -Wextra -Werror -I. -I../desktop/external/vulkan/include -I../desktop/external/mu_lib \
+        cc -std=c11 -Wall -Wextra -Werror -I. -I../desktop/external/vulkan/include -I../mu_lib \
             "$src" "tests/$test.c" -l:libvulkan.so.1 -lm -o "$tmp/test"
         if [ "$test" = depth_resolve_split ]; then
             VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT \

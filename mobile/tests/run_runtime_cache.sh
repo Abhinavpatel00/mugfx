@@ -16,7 +16,7 @@ assert src.count(old) == 1
 open(sys.argv[1], 'w').write(src.replace(old, 'uint32_t instance_version = VK_API_VERSION_1_1;'))
 PY
 for src in vk_mobile.c "$tmp/forced11.c"; do
-    cc -std=c11 -Wall -Wextra -Werror -I. -I../desktop/external/vulkan/include -I../desktop/external/mu_lib \
+    cc -std=c11 -Wall -Wextra -Werror -I. -I../desktop/external/vulkan/include -I../mu_lib \
         "$src" tests/runtime_cache.c -Wl,--wrap=vkCreateRenderPass -Wl,--wrap=vkCreateFramebuffer \
         -Wl,--wrap=vkDestroyFramebuffer -l:libvulkan.so.1 -lm -o "$tmp/test"
     VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT \

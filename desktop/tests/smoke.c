@@ -3,9 +3,9 @@
  * for gpu_set_surface() and with it a frame that changes size, and
  * gpu_raw_instance(). ./toon uses those. What the GPU wrote is read back and
  * compared against what the shaders must have produced. */
-#include "../external/mu_lib/mu/mu_macros.h"
-#include "../external/mu_lib/mu/mu_math.h"
-#include "../external/mu_lib/mu/mu_shapes.h"
+#include "../../mu_lib/mu/mu_macros.h"
+#include "../../mu_lib/mu/mu_math.h"
+#include "../../mu_lib/mu/mu_shapes.h"
 
 #define MU_ESCAPE /* gpu_raw_device, pass_raw_cmd */
 #include "../vk.h"

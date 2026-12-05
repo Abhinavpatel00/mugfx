@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 CC=${CC:-cc}
-INC='-I. -I../desktop/external/vulkan/include -I../desktop/external/mu_lib'
+INC='-I. -I../desktop/external/vulkan/include -I../mu_lib'
 
 glslangValidator -V --target-env vulkan1.1 tests/async_frame.vert -o "$tmp/vs.spv" >/dev/null
 glslangValidator -V --target-env vulkan1.1 tests/async_frame.frag -o "$tmp/fs.spv" >/dev/null

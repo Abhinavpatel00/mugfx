@@ -76,11 +76,11 @@
  *   13 profiling
  */
 
-#include "external/mu_lib/mu/mu_macros.h" /* first: owns the POSIX feature test */
-#include "external/mu_lib/mu/mu_fast_codec.h"
-#include "external/mu_lib/mu/mu_files.h"
-#include "external/mu_lib/mu/mu_id_pool.h"
-#include "external/mu_lib/mu/mu_time.h"
+#include "../mu_lib/mu/mu_macros.h" /* first: owns the POSIX feature test */
+#include "../mu_lib/mu/mu_fast_codec.h"
+#include "../mu_lib/mu/mu_files.h"
+#include "../mu_lib/mu/mu_id_pool.h"
+#include "../mu_lib/mu/mu_time.h"
 
 #define VOLK_IMPLEMENTATION
 #include "external/volk/volk.h"
@@ -346,6 +346,12 @@ struct Readback {
     bool     used, done;
 };
 
+struct GpuCmd {
+    Gpu            *g;
+    VkCommandBuffer cmd;
+    bool            open;
+};
+
 struct Gpu {
     /* device */
     VkInstance                       instance;
@@ -386,6 +392,7 @@ struct Gpu {
     bool            in_frame, profile;
     Image           frame_target;
     Pass            pass;
+    GpuCmd          explicit_cmd;
     Upload          upload;
     FrameStats     *recording; /* the frame being recorded, or `offline` */
     FrameStats      offline;   /* work recorded outside a frame */
@@ -3573,4 +3580,211 @@ void gpu_dump_stats(const Gpu *g, const char *path)
     }
     if (path)
         fclose(out);
+}
+
+/* ============================================================================
+ * 16. EXPLICIT COMMAND-BUFFER & MANUAL-BARRIER HAL
+ * ==========================================================================*/
+
+VkImage gpu_raw_image(const Gpu *g, Image img)
+{
+    return image_slot(g, img)->image;
+}
+
+VkBuffer gpu_raw_buffer(const Gpu *g, Buffer b)
+{
+    return buffer_slot(g, b)->buffer;
+}
+
+uint32_t gpu_image_mips(const Gpu *g, Image img)
+{
+    uint32_t m = image_slot(g, img)->mips;
+    return m ? m : 1u;
+}
+
+void gpu_mark_image_layout(Gpu *g, Image img, VkImageLayout layout, VkPipelineStageFlags2 stages, VkAccessFlags2 access)
+{
+    ImageSlot *s = image_slot(g, img);
+    uint32_t   i;
+
+    for (i = 0; i < s->mips; ++i)
+        s->sync[i] = (Sync){ .layout = layout, .stages = stages, .access = access };
+}
+
+GpuCmd *gpu_cmd_begin(Gpu *g)
+{
+    MU_ASSERT(!g->explicit_cmd.open && !g->pass.open && !g->upload.open);
+    g->explicit_cmd = (GpuCmd){
+        .g    = g,
+        .cmd  = cmd_open(g),
+        .open = true,
+    };
+    return &g->explicit_cmd;
+}
+
+void gpu_cmd_barrier(GpuCmd *cmd, const VkDependencyInfo *dep)
+{
+    MU_ASSERT(cmd && cmd->open && !cmd->g->pass.open && dep);
+    vkCmdPipelineBarrier2(cmd->cmd, dep);
+    cmd->g->recording->barriers++;
+}
+
+Pass *gpu_cmd_begin_compute(GpuCmd *cmd, Pipe pipe)
+{
+    Gpu        *g     = cmd->g;
+    Pass       *p     = &g->pass;
+    FrameStats *stats = g->recording;
+    bool        counted;
+
+    MU_ASSERT(cmd && cmd->open && !p->open);
+    counted = stats->pass_count < MAX_PASSES;
+    memset(p, 0, sizeof *p);
+    p->g    = g;
+    p->cmd  = cmd->cmd;
+    p->kind = PASS_COMPUTE;
+    p->open = true;
+    p->row  = stats->pass_count;
+    p->stat = counted ? &stats->passes[p->row] : &g->spill;
+    stats->pass_count += counted;
+    memset(p->stat, 0, sizeof *p->stat);
+    snprintf(p->stat->name, sizeof p->stat->name, "%s", "compute");
+    if (HANDLE_VALID(pipe))
+        bind_pipe(p, pipe);
+    return p;
+}
+
+void gpu_cmd_end_compute(GpuCmd *cmd, Pass *p)
+{
+    MU_ASSERT(cmd && cmd->open && p == &cmd->g->pass && p->open && p->kind == PASS_COMPUTE);
+    p->open = false;
+}
+
+Pass *gpu_cmd_begin_graphics(GpuCmd *cmd, const GpuRenderPassDesc *desc)
+{
+    static const VkAttachmentLoadOp  LOAD_OPS[]  = { [LOAD] = VK_ATTACHMENT_LOAD_OP_LOAD, [CLEAR] = VK_ATTACHMENT_LOAD_OP_CLEAR, [DONT_CARE] = VK_ATTACHMENT_LOAD_OP_DONT_CARE };
+    static const VkAttachmentStoreOp STORE_OPS[] = { [STORE] = VK_ATTACHMENT_STORE_OP_STORE, [STORE_DISCARD] = VK_ATTACHMENT_STORE_OP_DONT_CARE };
+    Gpu                             *g           = cmd->g;
+    Pass                            *p           = &g->pass;
+    FrameStats                      *stats       = g->recording;
+    bool                             counted     = stats->pass_count < MAX_PASSES;
+    VkExtent2D                       area        = { desc->width, desc->height };
+    VkRenderingAttachmentInfo        colors[MAX_COLOR_ATTACHMENTS], depth;
+    VkRenderingInfo                  rendering   = {
+        .sType                = VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .layerCount           = MU_MAX(MU_MAX(desc->colors[0].image.layer_count, desc->depth.image.layer_count), 1),
+        .viewMask             = desc->view_mask,
+        .colorAttachmentCount = desc->color_count,
+        .pColorAttachments    = colors,
+    };
+    uint32_t i, j;
+
+    MU_ASSERT(cmd && cmd->open && !p->open && desc);
+    MU_ASSERT(desc->color_count <= MAX_COLOR_ATTACHMENTS && (desc->color_count || desc->has_depth));
+
+    memset(p, 0, sizeof *p);
+    p->g               = g;
+    p->cmd             = cmd->cmd;
+    p->kind            = PASS_GRAPHICS;
+    p->samples         = 1;
+    p->state.write_mask = 0xffff;
+    p->open            = true;
+    p->row             = stats->pass_count;
+    p->stat            = counted ? &stats->passes[p->row] : &g->spill;
+    p->views           = MU_MAX(mu_popcount_u32(desc->view_mask), 1u);
+    stats->pass_count += counted;
+    memset(p->stat, 0, sizeof *p->stat);
+    snprintf(p->stat->name, sizeof p->stat->name, "%s", desc->name ? desc->name : "graphics");
+
+    for (i = 0; i < desc->color_count; ++i)
+    {
+        const GpuRenderPassAttach *a      = &desc->colors[i];
+        ImageSlot                 *s      = image_slot(g, a->image.image);
+        ImageSub                   target = { .image = a->image.image, .mip = a->image.mip, .mip_count = 1, .layer = a->image.layer, .layer_count = a->image.layer_count };
+
+        MU_ASSERT(!a->read_only);
+        colors[i] = (VkRenderingAttachmentInfo){
+            .sType       = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView   = image_view(g, s, target, s->format.aspect)->view,
+            .imageLayout = a->layout,
+            .loadOp      = LOAD_OPS[a->load],
+            .storeOp     = STORE_OPS[a->store],
+        };
+        for (j = 0; j < 4; ++j)
+            colors[i].clearValue.color.float32[j] = a->clear[j];
+        for (j = 0; j < 4 && s->format.integer; ++j)
+            colors[i].clearValue.color.uint32[j] = (uint32_t)a->clear[j];
+        if (HANDLE_VALID(a->resolve.image))
+        {
+            ImageSub resolve = { .image = a->resolve.image, .mip = a->resolve.mip, .mip_count = 1, .layer = a->resolve.layer, .layer_count = a->resolve.layer_count };
+            colors[i].resolveMode        = a->resolve_mode ? (VkResolveModeFlagBits)a->resolve_mode
+                                         : s->format.integer ? VK_RESOLVE_MODE_SAMPLE_ZERO_BIT : VK_RESOLVE_MODE_AVERAGE_BIT;
+            colors[i].resolveImageView   = image_view(g, image_slot(g, a->resolve.image), resolve, s->format.aspect)->view;
+            colors[i].resolveImageLayout = a->resolve_layout ? a->resolve_layout : a->layout;
+        }
+        p->color_formats[i] = s->format.vk;
+        p->color_integer[i] = s->format.integer;
+        p->samples          = s->samples;
+        area.width          = area.width ? area.width : MU_MAX(s->width >> target.mip, 1u);
+        area.height         = area.height ? area.height : MU_MAX(s->height >> target.mip, 1u);
+    }
+    p->color_count = desc->color_count;
+
+    if (desc->has_depth)
+    {
+        const GpuRenderPassAttach *a      = &desc->depth;
+        ImageSlot                 *s      = image_slot(g, a->image.image);
+        ImageSub                   target = { .image = a->image.image, .mip = a->image.mip, .mip_count = 1, .layer = a->image.layer, .layer_count = a->image.layer_count };
+
+        MU_ASSERT(!a->read_only || (a->load == LOAD && !HANDLE_VALID(a->resolve.image)));
+        depth = (VkRenderingAttachmentInfo){
+            .sType        = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView    = image_view(g, s, target, s->format.aspect)->view,
+            .imageLayout  = a->layout,
+            .loadOp       = LOAD_OPS[a->load],
+            .storeOp      = a->read_only ? VK_ATTACHMENT_STORE_OP_NONE : STORE_OPS[a->store],
+            .clearValue.depthStencil = { a->clear[0], (uint32_t)a->clear[1] },
+        };
+        if (HANDLE_VALID(a->resolve.image))
+        {
+            ImageSub resolve = { .image = a->resolve.image, .mip = a->resolve.mip, .mip_count = 1, .layer = a->resolve.layer, .layer_count = a->resolve.layer_count };
+            depth.resolveMode        = a->resolve_mode ? (VkResolveModeFlagBits)a->resolve_mode : VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+            depth.resolveImageView   = image_view(g, image_slot(g, a->resolve.image), resolve, s->format.aspect)->view;
+            depth.resolveImageLayout = a->resolve_layout ? a->resolve_layout : a->layout;
+        }
+        p->depth_read_only           = a->read_only;
+        p->depth_format              = s->format.vk;
+        p->stencil_format            = s->format.aspect & VK_IMAGE_ASPECT_STENCIL_BIT ? s->format.vk : VK_FORMAT_UNDEFINED;
+        p->samples                   = s->samples;
+        rendering.pDepthAttachment   = &depth;
+        rendering.pStencilAttachment = p->stencil_format ? &depth : NULL;
+        area.width                   = area.width ? area.width : MU_MAX(s->width >> target.mip, 1u);
+        area.height                  = area.height ? area.height : MU_MAX(s->height >> target.mip, 1u);
+    }
+
+    MU_ASSERT(area.width && area.height);
+    rendering.renderArea.extent = area;
+    vkCmdBeginRendering(p->cmd, &rendering);
+    p->area = area;
+    set_viewport(p, 0.0f, 0.0f, (float)area.width, (float)area.height);
+    set_scissor(p, 0, 0, area.width, area.height);
+    return p;
+}
+
+void gpu_cmd_end_graphics(GpuCmd *cmd, Pass *p)
+{
+    MU_ASSERT(cmd && cmd->open && p == &cmd->g->pass && p->open && p->kind == PASS_GRAPHICS);
+    vkCmdEndRendering(p->cmd);
+    p->open = false;
+}
+
+bool gpu_cmd_end_and_submit(Gpu *g, GpuCmd *cmd)
+{
+    MU_ASSERT(g && cmd == &g->explicit_cmd && cmd->open && !g->pass.open);
+    cmd->open = false;
+    if (!g->in_frame)
+    {
+        flush(g);
+        timeline_wait(g, g->submitted);
+    }
+    return true;
 }

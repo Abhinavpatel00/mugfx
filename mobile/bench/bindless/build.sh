@@ -32,7 +32,7 @@ glslangValidator -V --target-env vulkan1.2 "$HERE/nu.comp"       -o "$OUT/nu.spv
 "$CC" -std=c11 -O2 -Wall -Wextra -Werror \
     -I "$ROOT/mobile" \
     -I "$ROOT/desktop/external/vulkan/include" \
-    -I "$ROOT/desktop/external/mu_lib" \
+    -I "$ROOT/mu_lib" \
     "$HERE/bench.c" "$ROOT/mobile/vk_mobile.c" \
     -o "$OUT/bench" -lvulkan -lm -landroid
 

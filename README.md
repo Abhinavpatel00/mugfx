@@ -44,7 +44,7 @@ bash mobile/tests/run_all.sh   # full regression suite (needs a Vulkan device)
 ```
 
 The library needs the Vulkan headers in `desktop/external/vulkan/include` and
-`mu_lib`'s arena headers in `desktop/external/mu_lib`, both vendored here. See
+`mu_lib`'s arena headers in `mu_lib`, both vendored here. See
 `mobile/README.md` and `mobile/VK_MOBILE_BACKEND.md` for the API, build details,
 validation coverage and limitations.
 
@@ -71,7 +71,7 @@ For the mobile backend, compile and link the library:
 cc -std=c11 -O2 -Wall -Wextra -Werror \
   -I mugfx/mobile \
   -I mugfx/desktop/external/vulkan/include \
-  -I mugfx/desktop/external/mu_lib \
+  -I mugfx/mu_lib \
   your_app.c mugfx/mobile/vk_mobile.c mugfx/mobile/pass_cache.c \
   -lvulkan -lm
 ```
@@ -89,7 +89,7 @@ mui/       optional retained-mode UI toolkit, gallery example, tests
 ```
 
 Vendored build-time dependencies stay under `desktop/external/` and
-`mobile/external/`; `desktop/external/mu_lib` is a git submodule.
+`mobile/external/`; `mu_lib` is a git submodule.
 
 ## Notes
 

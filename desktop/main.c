@@ -36,18 +36,18 @@
  *            --orbit DEGREES --elevation DEGREES --seconds N
  */
 
-#include "external/mu_lib/mu/mu_macros.h" /* first: owns the POSIX feature test */
-#include "external/mu_lib/mu/mu_common.h"
-#include "external/mu_lib/mu/mu_math.h"
-#include "external/mu_lib/mu/mu_noise_math.h" /* before mu_shapes.h: mu_shape_rock uses its fbm */
+#include "../mu_lib/mu/mu_macros.h" /* first: owns the POSIX feature test */
+#include "../mu_lib/mu/mu_common.h"
+#include "../mu_lib/mu/mu_math.h"
+#include "../mu_lib/mu/mu_noise_math.h" /* before mu_shapes.h: mu_shape_rock uses its fbm */
 #define MU_NOISE_MATH_H /* what mu_shapes.h looks for; mu_noise_math.h no longer defines it (now #pragma once) */
-#include "external/mu_lib/mu/mu_shapes.h"
-#include "external/mu_lib/mu/mu_easing.h"
-#include "external/mu_lib/mu/mu_input.h"
-#include "external/mu_lib/mu/mu_log.h"
-#include "external/mu_lib/mu/mu_pcg.h"
-#include "external/mu_lib/mu/mu_sort.h"
-#include "external/mu_lib/mu/mu_time.h"
+#include "../mu_lib/mu/mu_shapes.h"
+#include "../mu_lib/mu/mu_easing.h"
+#include "../mu_lib/mu/mu_input.h"
+#include "../mu_lib/mu/mu_log.h"
+#include "../mu_lib/mu/mu_pcg.h"
+#include "../mu_lib/mu/mu_sort.h"
+#include "../mu_lib/mu/mu_time.h"
 
 #include "platform.h"
 #include "vk.h"

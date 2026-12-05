@@ -21,7 +21,7 @@ for src in vk_mobile.c "$tmp/forced11.c"; do
         libs=''
         if [ "$test" = async_frame ]; then wrap='-Wl,--wrap=vkQueueWaitIdle -Wl,--wrap=vkDeviceWaitIdle -Wl,--wrap=vkWaitForFences'; libs='-lxcb'; fi
         # Intentional word splitting for compiler flag lists.
-        cc -std=c11 -Wall -Wextra -Werror -I. -I../desktop/external/vulkan/include -I../desktop/external/mu_lib \
+        cc -std=c11 -Wall -Wextra -Werror -I. -I../desktop/external/vulkan/include -I../mu_lib \
             "$src" "tests/$test.c" $wrap -l:libvulkan.so.1 $libs -lm -o "$tmp/test"
         if [ "$test" = async_frame ]; then
             VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT \
@@ -51,7 +51,7 @@ old='.multiDrawIndirect = supported.features.multiDrawIndirect,'
 assert s.count(old)==1
 open(sys.argv[2],'w').write(s.replace(old,'.multiDrawIndirect = VK_FALSE,'))
 PY
-cc -std=c11 -Wall -Wextra -Werror -I. -I../desktop/external/vulkan/include -I../desktop/external/mu_lib \
+cc -std=c11 -Wall -Wextra -Werror -I. -I../desktop/external/vulkan/include -I../mu_lib \
     "$tmp/no-multi.c" tests/draw_parameters.c -l:libvulkan.so.1 -lm -o "$tmp/test"
 VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT \
     "$tmp/test" "$tmp/draw_parameters.vert.spv" "$tmp/draw_parameters.frag.spv" >"$tmp/log" 2>&1 || { cat "$tmp/log"; exit 1; }
@@ -65,7 +65,7 @@ old='.shaderDrawParameters = supported_draw_parameters.shaderDrawParameters'
 assert s.count(old)==1
 open(sys.argv[2],'w').write(s.replace(old,'.shaderDrawParameters = VK_FALSE'))
 PY
-cc -std=c11 -Wall -Wextra -Werror -I. -I../desktop/external/vulkan/include -I../desktop/external/mu_lib \
+cc -std=c11 -Wall -Wextra -Werror -I. -I../desktop/external/vulkan/include -I../mu_lib \
     "$tmp/no-draw-parameters.c" tests/draw_parameters.c -l:libvulkan.so.1 -lm -o "$tmp/test"
 VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT \
     "$tmp/test" "$tmp/draw_parameters.vert.spv" "$tmp/draw_parameters.frag.spv" >"$tmp/log" 2>&1 || { cat "$tmp/log"; exit 1; }

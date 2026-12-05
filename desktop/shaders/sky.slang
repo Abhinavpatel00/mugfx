@@ -6,7 +6,7 @@
  *  weight 0: silhouettes against the sky get a line, the sky itself gets none.
  * ==========================================================================*/
 #include "shared.slang"
-#include "../external/mu_lib/mu/shaders/noise.slang"
+#include "../../mu_lib/mu/shaders/noise.slang"
 
 struct SkyPush
 {

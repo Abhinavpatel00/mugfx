@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 CC=${CC:-cc}
-INC='-I. -I../desktop/external/vulkan/include -I../desktop/external/mu_lib'
+INC='-I. -I../desktop/external/vulkan/include -I../mu_lib'
 $CC -std=c11 -O2 -Wall -Wextra -Werror $INC tests/memory_stats_unit.c \
   -Wl,--wrap=vkAllocateMemory -Wl,--wrap=vkFreeMemory -l:libvulkan.so.1 -lm -o "$tmp/unit"
 "$tmp/unit"

@@ -73,7 +73,7 @@ def main():
         subprocess.run(['python3', 'tests/force_vulkan11.py', str(forced)], cwd=ROOT, check=True)
         binaries = {}
         flags = ['-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-I.',
-                 '-I../desktop/external/vulkan/include', '-I../desktop/external/mu_lib']
+                 '-I../desktop/external/vulkan/include', '-I../mu_lib']
         wrappers = ['vkCreateDescriptorPool', 'vkDestroyDescriptorPool', 'vkAllocateDescriptorSets',
                     'vkUpdateDescriptorSets', 'vkCmdBindDescriptorSets', 'vkQueueSubmit']
         for mode, source in [('native', ROOT / 'vk_mobile.c'), ('forced11', forced)]:

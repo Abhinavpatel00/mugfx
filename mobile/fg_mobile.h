@@ -1,12 +1,14 @@
 #pragma once
 
-// fg_mobile.h -- frame graph compiler layered on top of vk_mobile.h.
+// fg_mobile.h -- production frame graph compiler layered on top of vk_mobile.h.
 //
 // Compiles a frame's passes into a single GpuCmd with:
 //   - Dead-pass culling and dead-attachment storeOp = DONT_CARE inference
-//   - Exact RAW / WAR / WAW barrier tracking (execution-only for WAR)
+//   - Exact RAW / WAR / WAW barrier tracking per mip level (execution-only WAR)
 //   - Single coalesced VkDependencyInfo per pass (zero ALL_COMMANDS stalls)
-//   - Cached transient image pooling across frames
+//   - Automatic on-chip subpass merging via FG_READ_INPUT_ATTACH
+//   - Cached transient image pooling with LRU idle eviction & intra-frame aliasing
+//   - Render-pass finalLayout fusion for imported / swapchain images
 
 #include "vk_mobile.h"
 
@@ -33,13 +35,18 @@ typedef enum FgAccess {
     FG_READ_INDIRECT,
     FG_ATTACH_COLOR,
     FG_ATTACH_DEPTH_WRITE,
-    FG_ATTACH_DEPTH_READ
+    FG_ATTACH_DEPTH_READ,
+    FG_READ_INPUT_ATTACH
 } FgAccess;
 
 typedef struct FgImageUse {
     FgImage    image;
     FgAccess   access;
     StageFlags stages;
+    uint32_t   mip;
+    uint32_t   mip_count;   // 0 = all remaining mips
+    uint32_t   layer;
+    uint32_t   layer_count; // 0 = all remaining layers
 } FgImageUse;
 
 typedef struct FgBufferUse {
@@ -55,6 +62,8 @@ typedef struct FgAttach {
     VmLoad      load;
     float       clear[4];
     bool        read_only;
+    uint32_t    mip;
+    uint32_t    layer;
 } FgAttach;
 
 typedef void (*FgRecordFn)(Pass *p, void *user);
@@ -80,9 +89,12 @@ typedef struct FgPassDesc {
 typedef struct FgStats {
     uint32_t passes_submitted;
     uint32_t passes_culled;
+    uint32_t subpasses_merged;
     uint32_t barrier_batches;
     uint32_t image_barriers;
     uint32_t buffer_barriers;
+    uint32_t transient_allocations;
+    uint32_t transient_reuses;
 } FgStats;
 
 Fg *fg_create(Gpu *g);
@@ -94,6 +106,12 @@ FgImage  fg_import_image(Fg *fg, Image img, VkImageLayout initial_layout,
 FgImage  fg_transient_image(Fg *fg, const ImageDesc *desc);
 FgBuffer fg_import_buffer(Fg *fg, Buffer buf, VkPipelineStageFlags2 initial_stage,
                           VkAccessFlags2 initial_access);
+
+// Resolve compiled handles and bindless IDs (valid inside record callbacks).
+Image    fg_image_handle(const Fg *fg, FgImage img);
+Buffer   fg_buffer_handle(const Fg *fg, FgBuffer buf);
+uint32_t fg_sampled_id(const Fg *fg, FgImage img);
+uint32_t fg_storage_id(const Fg *fg, FgImage img);
 
 bool fg_add_pass(Fg *fg, const FgPassDesc *desc);
 bool fg_compile_and_execute(Fg *fg, FgStats *out_stats);

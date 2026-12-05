@@ -24,7 +24,7 @@ make smoke         # vk_mobile smoke test (needs a Vulkan loader + device)
 ```
 
 The build needs the Vulkan headers in `../desktop/external/vulkan/include` and
-`mu_lib`'s arena headers in `../desktop/external/mu_lib`; both are in this
+`mu_lib`'s arena headers in `../mu_lib`; both are in this
 repository. Override `VULKAN=` / `MU_LIB=` to point elsewhere.
 
 To use the library in your own program, compile `vk_mobile.c` and
@@ -34,7 +34,7 @@ To use the library in your own program, compile `vk_mobile.c` and
 cc -std=c11 -O2 -Wall -Wextra -Werror \
   -I path/to/mobile \
   -I path/to/desktop/external/vulkan/include \
-  -I path/to/desktop/external/mu_lib \
+  -I path/to/mu_lib \
   your_app.c vk_mobile.c pass_cache.c -lvulkan -lm
 ```
 

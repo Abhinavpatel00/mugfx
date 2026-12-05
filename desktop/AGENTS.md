@@ -1,7 +1,7 @@
 # AGENTS.md — rules for writing code in this repository
 
 The C style for this repository is the one in
-[`external/mu_lib/AGENTS.md`](external/mu_lib/AGENTS.md). Read it; it applies
+[`../mu_lib/AGENTS.md`](../mu_lib/AGENTS.md). Read it; it applies
 here unchanged. The two rules below are repeated here because the demos are
 where they are broken most often.
 

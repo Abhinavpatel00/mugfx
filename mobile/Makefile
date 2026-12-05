@@ -13,13 +13,13 @@
 # pass_cache.c into your app, or link libvk_mobile.a and include vk_mobile.h.
 #
 # Dependencies: the Vulkan headers in ../desktop/external/vulkan/include and
-# mu_lib's arena headers in ../desktop/external/mu_lib.
+# mu_lib's arena headers in ../mu_lib.
 
 CC      ?= cc
 AR      ?= ar
 CFLAGS  ?= -O2 -g -std=c11 -Wall -Wextra -Werror
 VULKAN  ?= ../desktop/external/vulkan/include
-MU_LIB  ?= ../desktop/external/mu_lib
+MU_LIB  ?= ../mu_lib
 LDLIBS  ?= -lvulkan -lm
 INC     := -I. -I$(VULKAN) -I$(MU_LIB)
 

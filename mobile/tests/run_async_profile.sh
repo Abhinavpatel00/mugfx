@@ -16,7 +16,7 @@ assert src.count(old) == 1
 open(sys.argv[1], 'w').write(src.replace(old, 'uint32_t instance_version = VK_API_VERSION_1_1;'))
 PY
 for src in vk_mobile.c "$tmp/forced11.c"; do
-    cc -std=c11 -Wall -Wextra -Werror -I. -I../desktop/external/vulkan/include -I../desktop/external/mu_lib \
+    cc -std=c11 -Wall -Wextra -Werror -I. -I../desktop/external/vulkan/include -I../mu_lib \
         "$src" tests/async_profile.c -Wl,--wrap=vkQueueWaitIdle -Wl,--wrap=vkDeviceWaitIdle \
         -Wl,--wrap=vkQueueSubmit -Wl,--wrap=vkGetQueryPoolResults -Wl,--wrap=vkWaitForFences \
         -Wl,--wrap=vkAcquireNextImageKHR -Wl,--wrap=vkQueuePresentKHR -l:libvulkan.so.1 -lxcb -lm -o "$tmp/test"

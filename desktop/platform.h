@@ -4,7 +4,7 @@
 // platform.h — one window, and what the user does to it.
 //
 // The window's keyboard, mouse and frame time arrive as a MuInputState
-// (external/mu_lib/mu/mu_input.h), and its Vulkan surface goes to
+// (../mu_lib/mu/mu_input.h), and its Vulkan surface goes to
 // gpu_set_surface(). platform.c implements this with GLFW and is the only
 // file that includes GLFW.
 //

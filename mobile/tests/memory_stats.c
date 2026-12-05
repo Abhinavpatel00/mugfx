@@ -89,14 +89,16 @@ int main(void) {
     assert(HANDLE_VALID(image)); check(g);
     uint8_t bytes[256]; memset(bytes,42,sizeof bytes);
     UploadTicket ticket=upload_buffer_async(g,RANGE_AT(device,0,sizeof bytes),bytes); assert(HANDLE_VALID(ticket));
-    s=check(g); assert(s.live_allocations>=3);
+    s=check(g); assert(s.live_allocations>=2);
     assert(upload_ticket_wait(g,ticket,UINT64_MAX)==UPLOAD_TICKET_COMPLETE); check(g);
     assert(upload_ticket_release(g,ticket)); check(g);
     fail_alloc=1; assert(!HANDLE_VALID(buffer_host(g,16u*1024u*1024u))); assert(!fail_alloc); check(g);
     fail_bind=1; assert(!HANDLE_VALID(buffer_host(g,64))); assert(!fail_bind); check(g);
     fail_map=1; assert(!HANDLE_VALID(buffer_host(g,16u*1024u*1024u))); assert(!fail_map); check(g);
-    image_destroy(g,image); buffer_destroy(g,host); buffer_destroy(g,device); s=check(g);
-    assert(!s.live_allocations && !s.live_bytes && s.allocation_failures==1);
+    image_destroy(g,image); buffer_destroy(g,host); buffer_destroy(g,device);
+    s=check(g); assert(s.live_allocations>=1);
+    gpu_trim(g);
+    s=check(g); assert(!s.live_allocations && !s.live_bytes && s.allocation_failures==1);
     printf("memory tracking: calls=%" PRIu64 ", failures=%" PRIu64 ", peak bytes=%" PRIu64 ", types=%u\n",
            s.allocation_calls,s.allocation_failures,s.peak_bytes,s.memory_type_count);
     assert(gpu_try_destroy(g)); assert(!live_count && !live_bytes);

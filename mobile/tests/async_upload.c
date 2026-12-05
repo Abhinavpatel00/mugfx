@@ -139,8 +139,6 @@ int main(int argc, char **argv) {
     assert(fail_buffer && submits==rejected_submits && idle_waits==rejected_idle && queue_waits==rejected_queue);
     assert(!HANDLE_VALID(upload_buffer_async(g,small,values))); // consumes the injected creation failure
     assert(!fail_buffer);
-    fail_alloc=1; assert(!HANDLE_VALID(upload_buffer_async(g,small,values)));
-    fail_map=1; assert(!HANDLE_VALID(upload_buffer_async(g,small,values)));
     fail_fence=1; assert(!HANDLE_VALID(upload_buffer_async(g,small,values)));
     fail_begin=1; assert(!HANDLE_VALID(upload_buffer_async(g,small,values)));
     fail_end=1; assert(!HANDLE_VALID(upload_buffer_async(g,small,values)));
@@ -156,6 +154,8 @@ int main(int argc, char **argv) {
     for (size_t i=0; i<n; ++i) bytes[i]=(uint8_t)(i*13u+7u);
     memcpy(expected,bytes,n);
     Buffer large=buffer_create(g,&(BufferDesc){.size=n+5,.usage=BUF_DEVICE}); assert(HANDLE_VALID(large));
+    fail_alloc=1; assert(!HANDLE_VALID(upload_buffer_async(g,RANGE_AT(large,2,n),bytes))); assert(!fail_alloc);
+    fail_map=1; assert(!HANDLE_VALID(upload_buffer_async(g,RANGE_AT(large,2,n),bytes))); assert(!fail_map);
     t=upload_buffer_async(g,RANGE_AT(large,2,n),bytes); assert(HANDLE_VALID(t)); memset(bytes,0,n);
     assert(upload_ticket_wait(g,t,UINT64_MAX)==UPLOAD_TICKET_COMPLETE); assert(upload_ticket_release(g,t));
     check_readback(g,RANGE_AT(large,2,n),expected);

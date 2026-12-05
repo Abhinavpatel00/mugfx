@@ -396,6 +396,7 @@ typedef struct GpuDesc {
 
     VkDeviceSize size_of_cpu_pool;      // persistent host arena; 0 defaults to 2 MiB
     VkDeviceSize size_of_gpu_pool;      // device buffer arena; 0 defaults to 16 MiB
+    VkDeviceSize size_of_transient_pool;// per-frame transient arena; 0 defaults to 4 MiB
     VkDeviceSize size_of_staging_pool;  // staging buffer arena; 0 defaults to 8 MiB
 
     // Optional serialized VkPipelineCache. A cache may reduce compilation cost.
@@ -441,7 +442,6 @@ typedef struct GpuInfo {
 
     bool unified_memory;            // at least one memory type is host-visible and device-local
     bool lazy_transient_memory;     // LAZILY_ALLOCATED tile-only memory
-    bool buffer_device_address;
     bool descriptor_indexing;
     bool synchronization2;
     bool multiview;
@@ -486,7 +486,9 @@ typedef struct GpuMemoryTypeStats {
     uint64_t live_allocations, live_bytes, peak_allocations, peak_bytes;
 } GpuMemoryTypeStats;
 typedef struct GpuMemoryHeapInfo {
-    VkDeviceSize size; // physical heap size, not current budget or free space
+    VkDeviceSize size;   // physical heap size
+    VkDeviceSize budget; // VK_EXT_memory_budget heapBudget; 0 when unavailable
+    VkDeviceSize usage;  // VK_EXT_memory_budget heapUsage; 0 when unavailable
     VkMemoryHeapFlags flags;
 } GpuMemoryHeapInfo;
 typedef struct GpuMemoryStats {
@@ -494,6 +496,7 @@ typedef struct GpuMemoryStats {
     // False if disabled or if bounded tracking or integer accounting overflowed.
     // When false, ALL dynamic counts/bytes must be considered unavailable.
     bool counters_valid;
+    bool memory_budget_supported;
     uint32_t memory_type_count, memory_heap_count, max_memory_allocation_count;
     uint64_t allocation_calls, allocation_failures;
     uint64_t live_allocations, live_bytes, peak_allocations, peak_bytes;
@@ -515,6 +518,9 @@ bool       gpu_set_surface(Gpu *g, VkSurfaceKHR surface);
 // surface; swapchain-sized images are recreated, pipelines are not.
 void gpu_suspend(Gpu *g);
 bool gpu_resume(Gpu *g, VkSurfaceKHR surface, uint32_t width, uint32_t height);
+// Releases idle cached memory (empty pools, completed frame/upload retirements,
+// and idle internal staging) without stalling active GPU work.
+void gpu_trim(Gpu *g);
 
 // Extracts the serialized VkPipelineCache to save to disk.
 // Pass out_buf = NULL to query the size.
@@ -778,6 +784,9 @@ Range arena_alloc(Gpu *g, Arena arena, uint64_t size, uint64_t alignment);
 // per-frame constants avoid both a buffer per frame and an allocation per frame.
 Range arena_alias(Gpu *g, Arena arena, Range previous,
                        uint64_t size, uint64_t alignment);
+
+uint64_t arena_mark(const Gpu *g, Arena arena);
+bool     arena_reset_to(Gpu *g, Arena arena, uint64_t mark);
 
 ArenaStats arena_stats(const Gpu *g, Arena arena);
 
@@ -1210,6 +1219,42 @@ Pass *begin_pass(Gpu *g, const PassDesc *desc);
 void next_subpass(Pass *p);
 
 void end_pass(Pass *p);
+
+// Explicit command-buffer & manual-barrier HAL (zero implicit barriers).
+typedef struct GpuCmd GpuCmd;
+
+typedef struct GpuRenderPassAttach {
+    ImageSub      image;
+    ImageSub      resolve;
+    ResolveMode   resolve_mode;
+    VmLoad        load;
+    VmStore       store;
+    VkImageLayout initial_layout;
+    VkImageLayout final_layout;
+    float         clear[4];
+    bool          read_only;
+} GpuRenderPassAttach;
+
+typedef struct GpuRenderPassDesc {
+    uint32_t            width, height;
+    GpuRenderPassAttach colors[MAX_COLOR_ATTACHMENTS];
+    uint32_t            color_count;
+    GpuRenderPassAttach depth;
+    bool                has_depth;
+    SubpassDesc         subpasses[MAX_SUBPASSES];
+    uint32_t            subpass_count;
+    uint32_t            view_mask;
+} GpuRenderPassDesc;
+
+GpuCmd  *gpu_cmd_begin(Gpu *g);
+void     gpu_cmd_barrier(GpuCmd *cmd, const VkDependencyInfo *dep);
+Pass    *gpu_cmd_begin_graphics(GpuCmd *cmd, const GpuRenderPassDesc *desc);
+void     gpu_cmd_end_graphics(GpuCmd *cmd, Pass *p);
+Pass    *gpu_cmd_begin_compute(GpuCmd *cmd, Pipe pipe);
+void     gpu_cmd_end_compute(GpuCmd *cmd, Pass *p);
+bool     gpu_cmd_end_and_submit(Gpu *g, GpuCmd *cmd);
+VkImage  gpu_raw_image(const Gpu *g, Image img);
+VkBuffer gpu_raw_buffer(const Gpu *g, Buffer b);
 
 // Resolves (pipe, state, pass format) to a cached static VkPipeline and binds
 // it. This never emits a vkCmdSet*EXT call.

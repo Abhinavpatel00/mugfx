@@ -146,6 +146,7 @@ typedef struct ImageState {
 #define OA_POOL_CAPACITY      64u
 #define OA_DEFAULT_BLOCK_SIZE (16u * 1024u * 1024u)
 #define OA_MAX_ALLOCS_PER_POOL 4096u
+#define OA_EMPTY_POOL_KEEP    4u
 
 typedef struct OaPool {
     VkDeviceMemory memory;
@@ -153,9 +154,9 @@ typedef struct OaPool {
     uint32_t size;
     uint32_t memory_type;
     uint32_t live_allocs;
+    uint64_t last_empty_seq;
     bool is_linear;
     bool needs_map;
-    bool has_bda;
     bool coherent;
     bool active;
     OA_Allocator oa;
@@ -231,11 +232,12 @@ typedef struct BufferSlot {
     HostArena state_arena;
     BufferSegment *segments;
     uint32_t segment_count;
-    VkDeviceAddress address;
     void *mapped;
     uint32_t generation;
     bool coherent;
     bool expose_mapping;
+    bool flush_pending;
+    uint64_t flush_lo, flush_hi;
 } BufferSlot;
 
 typedef struct PassScratch {
@@ -258,6 +260,17 @@ typedef struct RetiredPass {
     uint32_t view_count;
     VkImageView *views;
 } RetiredPass;
+typedef struct RetiredDestroy {
+    HostArena arena;
+    struct RetiredDestroy *next;
+    VkBuffer buffer;
+    VkImage image;
+    OaAllocHandle alloc;
+    HostArena state_arena;
+    uint32_t view_count, fb_count;
+    VkImageView *views;
+    VkFramebuffer *fbs;
+} RetiredDestroy;
 typedef struct FrameSlot {
     VkFence fence;
     VkSemaphore acquire;
@@ -265,6 +278,7 @@ typedef struct FrameSlot {
     VkCommandBuffer profile_commands[PROFILE_QUERIES];
     uint32_t profile_command_count;
     RetiredPass *passes;
+    RetiredDestroy *retired_destroys;
     Buffer transient;
     bool submitted, profile_pending;
     uint64_t profile_started, profile_closed, profile_cpu_closed;
@@ -279,9 +293,10 @@ typedef struct MemoryRecord {
 
 typedef struct UploadTicketSlot {
     VkBuffer staging;
-    VkDeviceMemory memory;
+    OaAllocHandle alloc;
     VkCommandBuffer command;
     VkFence fence;
+    Buffer dst_buffer;
     uint64_t bytes;
     uint32_t generation;
     // 0 free; 1 pending; 2 complete; 3 failed/orphan after device loss.
@@ -319,7 +334,8 @@ struct Gpu {
     uint32_t swap_count, swap_index;
     VkSurfaceTransformFlagBitsKHR swap_transform;
     bool frame_active, surface_enabled, swapchain_enabled, vsync, pre_rotate, resizing_images;
-    bool hardware_buffer_enabled, sampler_anisotropy, texture_etc2, texture_astc;
+    bool hardware_buffer_enabled, sampler_anisotropy, texture_etc2, texture_astc, has_memory_budget;
+    uint64_t oa_pool_seq;
 #ifdef __ANDROID__
     bool external_ycbcr_copy;
     PFN_vkCmdPushDescriptorSetKHR cmd_push_descriptor;
@@ -340,7 +356,6 @@ struct Gpu {
     bool bindless;
     uint32_t api_version;
     PFN_vkCmdPipelineBarrier2 cmd_barrier2;
-    PFN_vkGetBufferDeviceAddress get_buffer_address;
     PFN_vkCreateRenderPass2 create_render_pass2;
     PFN_vkCmdDrawIndexedIndirectCount cmd_draw_indexed_indirect_count;
     VkPipelineCache pipeline_cache;
@@ -639,7 +654,7 @@ Gpu *gpu_create(const GpuDesc *desc) {
     g->persistent_arena = root;
     g->async_frames = desc->enable_async_frames && !desc->enable_pipeline_stats;
     g->arena_capacities[ARENA_DEVICE] = desc->size_of_gpu_pool ? desc->size_of_gpu_pool : (16u << 20);
-    g->arena_capacities[ARENA_TRANSIENT] = g->arena_capacities[ARENA_DEVICE];
+    g->arena_capacities[ARENA_TRANSIENT] = desc->size_of_transient_pool ? desc->size_of_transient_pool : (4u << 20);
     g->arena_capacities[ARENA_STAGING] = desc->size_of_staging_pool ? desc->size_of_staging_pool : (8u << 20);
     if (!host_arena_create(&g->frame_arena, 1u << 20) ||
         !host_arena_create(&g->scratch_arena, 64u << 20)) goto error;
@@ -733,13 +748,15 @@ Gpu *gpu_create(const GpuDesc *desc) {
         if (g->surface_enabled && !strcmp(device_extensions[i].extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) g->swapchain_enabled = true;
         if (!strcmp(device_extensions[i].extensionName, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME)) foreign_memory = true;
         if (!strcmp(device_extensions[i].extensionName, "VK_ANDROID_external_memory_android_hardware_buffer")) android_memory = true;
+        if (!strcmp(device_extensions[i].extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) g->has_memory_budget = true;
 #ifdef __ANDROID__
         if (!strcmp(device_extensions[i].extensionName, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)) push_descriptor = true;
 #endif
     }
     host_arena_reset_to(&g->scratch_arena, 0);
-    const char *enabled_device_extensions[4]; uint32_t enabled_device_extension_count = 0;
+    const char *enabled_device_extensions[8]; uint32_t enabled_device_extension_count = 0;
     if (g->swapchain_enabled) enabled_device_extensions[enabled_device_extension_count++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+    if (g->has_memory_budget) enabled_device_extensions[enabled_device_extension_count++] = VK_EXT_MEMORY_BUDGET_EXTENSION_NAME;
 #ifdef __ANDROID__
     g->hardware_buffer_enabled = foreign_memory && android_memory;
     if (g->hardware_buffer_enabled) {
@@ -769,7 +786,7 @@ Gpu *gpu_create(const GpuDesc *desc) {
         .pNext = &supported_multiview };
     vkGetPhysicalDeviceFeatures2(g->physical, &supported);
     VkPhysicalDeviceVulkan12Features enabled12 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
-        .drawIndirectCount = supported12.drawIndirectCount, .bufferDeviceAddress = supported12.bufferDeviceAddress,
+        .drawIndirectCount = supported12.drawIndirectCount,
         .shaderFloat16 = supported12.shaderFloat16 };
     g->bindless = supported12.runtimeDescriptorArray && supported12.descriptorBindingPartiallyBound &&
         supported12.shaderSampledImageArrayNonUniformIndexing && supported12.shaderStorageImageArrayNonUniformIndexing &&
@@ -855,10 +872,9 @@ Gpu *gpu_create(const GpuDesc *desc) {
         if (!g->cmd_barrier2) goto error;
     }
     if (g->api_version >= VK_API_VERSION_1_2) {
-        g->get_buffer_address = (PFN_vkGetBufferDeviceAddress)vkGetDeviceProcAddr(g->device, "vkGetBufferDeviceAddress");
         g->create_render_pass2 = (PFN_vkCreateRenderPass2)vkGetDeviceProcAddr(g->device, "vkCreateRenderPass2");
         g->cmd_draw_indexed_indirect_count = (PFN_vkCmdDrawIndexedIndirectCount)vkGetDeviceProcAddr(g->device, "vkCmdDrawIndexedIndirectCount");
-        if ((enabled12.bufferDeviceAddress && !g->get_buffer_address) || !g->create_render_pass2 ||
+        if (!g->create_render_pass2 ||
             (enabled12.drawIndirectCount && !g->cmd_draw_indexed_indirect_count)) goto error;
     }
     uint32_t family_count = 0;
@@ -999,7 +1015,6 @@ Gpu *gpu_create(const GpuDesc *desc) {
     info->draw_indirect_first_instance = enabled.drawIndirectFirstInstance;
     info->shader_draw_parameters = enabled_draw_parameters.shaderDrawParameters;
     info->multi_draw_indirect = enabled.multiDrawIndirect;
-    info->buffer_device_address = enabled12.bufferDeviceAddress;
     info->shader_float16 = enabled12.shaderFloat16;
     info->descriptor_indexing = g->bindless;
     for (uint32_t i = 0; i < g->memory_properties.memoryHeapCount; ++i)
@@ -1114,15 +1129,28 @@ static void retire_frame(Gpu *g, FrameSlot *frame) {
         vkFreeCommandBuffers(g->device, g->command_pool, 1, &frame->final_command);
         frame->final_command = VK_NULL_HANDLE;
     }
+    RetiredDestroy *rd = frame->retired_destroys;
+    while (rd) {
+        RetiredDestroy *next = rd->next;
+        for (uint32_t i = 0; i < rd->fb_count; ++i) vkDestroyFramebuffer(g->device, rd->fbs[i], NULL);
+        for (uint32_t i = 0; i < rd->view_count; ++i) vkDestroyImageView(g->device, rd->views[i], NULL);
+        if (rd->buffer) vkDestroyBuffer(g->device, rd->buffer, NULL);
+        if (rd->image) vkDestroyImage(g->device, rd->image, NULL);
+        if (rd->alloc.memory) oa_suballoc_free(g, &rd->alloc);
+        host_arena_destroy(&rd->state_arena);
+        HostArena arena = rd->arena; host_arena_destroy(&arena);
+        rd = next;
+    }
+    frame->retired_destroys = NULL;
 }
 static void upload_retire_resources(Gpu *g, UploadTicketSlot *s) {
     if (s->command) vkFreeCommandBuffers(g->device, g->command_pool, 1, &s->command);
     if (s->fence) vkDestroyFence(g->device, s->fence, NULL);
     if (s->staging) vkDestroyBuffer(g->device, s->staging, NULL);
-    if (s->memory) backend_free_memory(g, s->memory);
+    if (s->alloc.memory) oa_suballoc_free(g, &s->alloc);
     g->upload_in_flight_bytes -= s->bytes;
     s->command = VK_NULL_HANDLE; s->fence = VK_NULL_HANDLE;
-    s->staging = VK_NULL_HANDLE; s->memory = VK_NULL_HANDLE; s->bytes = 0;
+    s->staging = VK_NULL_HANDLE; s->dst_buffer = BUFFER_NIL; s->bytes = 0;
 }
 static bool wait_and_retire(Gpu *g) {
     ++g->stats.waits.device_idle_calls;
@@ -1222,19 +1250,76 @@ bool gpu_memory_stats(const Gpu *g, GpuMemoryStats *out) {
     out->memory_type_count = g->memory_properties.memoryTypeCount;
     out->memory_heap_count = g->memory_properties.memoryHeapCount;
     out->max_memory_allocation_count = g->properties.limits.maxMemoryAllocationCount;
+    out->memory_budget_supported = g->has_memory_budget;
     for (uint32_t i = 0; i < out->memory_type_count; ++i) {
         out->types[i].property_flags = g->memory_properties.memoryTypes[i].propertyFlags;
         out->types[i].heap_index = g->memory_properties.memoryTypes[i].heapIndex;
     }
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT
+    };
+    if (g->has_memory_budget) {
+        VkPhysicalDeviceMemoryProperties2 props2 = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,
+            .pNext = &budget
+        };
+        vkGetPhysicalDeviceMemoryProperties2(g->physical, &props2);
+    }
     for (uint32_t i = 0; i < out->memory_heap_count; ++i) {
         out->heaps[i].size = g->memory_properties.memoryHeaps[i].size;
         out->heaps[i].flags = g->memory_properties.memoryHeaps[i].flags;
+        if (g->has_memory_budget) {
+            out->heaps[i].budget = budget.heapBudget[i];
+            out->heaps[i].usage = budget.heapUsage[i];
+        }
     }
     return true;
+}
+void gpu_trim(Gpu *g) {
+    if (!g) return;
+    for (uint32_t i = 0; i < MAX_UPLOAD_TICKETS; ++i) {
+        UploadTicketSlot *s = &g->upload_tickets[i];
+        if (s->state == 1 && s->fence && vkGetFenceStatus(g->device, s->fence) == VK_SUCCESS) {
+            upload_retire_resources(g, s);
+            s->state = 2;
+        }
+    }
+    bool any_frame_submitted = false;
+    if (g->async_frames && !g->frame_active) {
+        for (uint32_t i = 0; i < FRAMES_IN_FLIGHT; ++i) {
+            FrameSlot *f = &g->frames[i];
+            if (!f->submitted) continue;
+            if (vkGetFenceStatus(g->device, f->fence) == VK_SUCCESS) {
+                if (vkResetFences(g->device, 1, &f->fence) == VK_SUCCESS) {
+                    retire_frame(g, f);
+                    f->submitted = false;
+                } else {
+                    any_frame_submitted = true;
+                }
+            } else {
+                any_frame_submitted = true;
+            }
+        }
+    }
+    if (!g->frame_active && !any_frame_submitted && !g->upload_open && HANDLE_VALID(g->transfer_staging)) {
+        Buffer b = g->transfer_staging;
+        g->transfer_staging = BUFFER_NIL;
+        buffer_destroy(g, b);
+    }
+    for (uint32_t i = 0; i < OA_POOL_CAPACITY; ++i) {
+        OaPool *pool = &g->oa_pools[i];
+        if (!pool->active || pool->live_allocs > 0) continue;
+        oa_destroy(&pool->oa);
+        if (pool->mapped) vkUnmapMemory(g->device, pool->memory);
+        if (pool->memory) backend_free_memory(g, pool->memory);
+        memset(pool, 0, sizeof *pool);
+    }
 }
 VkInstance gpu_raw_instance(const Gpu *g) { return g ? g->instance : VK_NULL_HANDLE; }
 const char *gpu_error(const Gpu *g) { return g ? g->error : "invalid GPU"; }
 
+// All buffers require HOST_VISIBLE on mobile UMA so every pool can be mapped once
+// and written directly; a future discrete-heap SoC can add a BUF_DEVICE_LOCAL opt-in.
 static uint32_t memory_type(const Gpu *g, uint32_t supported, bool *coherent) {
     uint32_t uma_coherent = UINT32_MAX;
     uint32_t host_coherent = UINT32_MAX;
@@ -1270,10 +1355,26 @@ static void oa_suballoc_free(Gpu *g, OaAllocHandle *h) {
             oa_free(&pool->oa, h->oa_alloc);
             if (pool->live_allocs > 0) --pool->live_allocs;
             if (pool->live_allocs == 0) {
-                oa_destroy(&pool->oa);
-                if (pool->mapped) vkUnmapMemory(g->device, pool->memory);
-                if (pool->memory) backend_free_memory(g, pool->memory);
-                memset(pool, 0, sizeof *pool);
+                pool->last_empty_seq = ++g->oa_pool_seq;
+                uint32_t empty_count = 0;
+                uint32_t oldest_idx = OA_POOL_CAPACITY;
+                uint64_t oldest_seq = UINT64_MAX;
+                for (uint32_t i = 0; i < OA_POOL_CAPACITY; ++i) {
+                    OaPool *p = &g->oa_pools[i];
+                    if (!p->active || p->live_allocs > 0) continue;
+                    ++empty_count;
+                    if (p->last_empty_seq < oldest_seq) {
+                        oldest_seq = p->last_empty_seq;
+                        oldest_idx = i;
+                    }
+                }
+                if (empty_count > OA_EMPTY_POOL_KEEP && oldest_idx < OA_POOL_CAPACITY) {
+                    OaPool *evict = &g->oa_pools[oldest_idx];
+                    oa_destroy(&evict->oa);
+                    if (evict->mapped) vkUnmapMemory(g->device, evict->memory);
+                    if (evict->memory) backend_free_memory(g, evict->memory);
+                    memset(evict, 0, sizeof *evict);
+                }
             }
         }
     }
@@ -1281,9 +1382,11 @@ static void oa_suballoc_free(Gpu *g, OaAllocHandle *h) {
 }
 
 static bool oa_suballoc_memory(Gpu *g, const VkMemoryRequirements *req, uint32_t mem_type,
-                               bool is_linear, bool needs_map, bool needs_bda, bool is_lazy,
+                               bool is_linear, bool needs_map, bool is_lazy,
+                               bool force_dedicated, VkImage dedicated_image,
                                OaAllocHandle *out) {
     memset(out, 0, sizeof *out);
+    if (!req->size) return false;
     bool is_coherent = (g->memory_properties.memoryTypes[mem_type].propertyFlags &
                         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
     VkDeviceSize align = req->alignment ? req->alignment : 1u;
@@ -1299,14 +1402,15 @@ static bool oa_suballoc_memory(Gpu *g, const VkMemoryRequirements *req, uint32_t
         alloc_size = oa_align_up_size(alloc_size, atom);
     }
 
-    if (is_lazy || !req->size || alloc_size > (OA_DEFAULT_BLOCK_SIZE / 2u) || align > OA_DEFAULT_BLOCK_SIZE) {
-        VkMemoryAllocateFlagsInfo address_flags = {
-            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
-            .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT
+    if (is_lazy || force_dedicated || alloc_size > (OA_DEFAULT_BLOCK_SIZE / 2u) || align > OA_DEFAULT_BLOCK_SIZE) {
+    dedicated:;
+        VkMemoryDedicatedAllocateInfo ded_info = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+            .image = dedicated_image
         };
         VkMemoryAllocateInfo alloc = {
             .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-            .pNext = needs_bda ? &address_flags : NULL,
+            .pNext = dedicated_image ? (const void *)&ded_info : NULL,
             .allocationSize = req->size,
             .memoryTypeIndex = mem_type
         };
@@ -1330,7 +1434,7 @@ static bool oa_suballoc_memory(Gpu *g, const VkMemoryRequirements *req, uint32_t
     for (uint32_t i = 0; i < OA_POOL_CAPACITY; ++i) {
         OaPool *pool = &g->oa_pools[i];
         if (!pool->active || pool->memory_type != mem_type || pool->is_linear != is_linear ||
-            pool->needs_map != needs_map || (needs_bda && !pool->has_bda)) {
+            pool->needs_map != needs_map) {
             continue;
         }
         OA_Allocation a = oa_allocate_aligned(&pool->oa, (oa_uint32)alloc_size, (oa_uint32)align);
@@ -1353,16 +1457,10 @@ static bool oa_suballoc_memory(Gpu *g, const VkMemoryRequirements *req, uint32_t
     for (uint32_t i = 0; i < OA_POOL_CAPACITY; ++i) {
         if (!g->oa_pools[i].active) { free_idx = i; break; }
     }
-    if (free_idx == OA_POOL_CAPACITY) return false;
+    if (free_idx == OA_POOL_CAPACITY) goto dedicated;
 
-    bool pool_bda = is_linear && g->info.buffer_device_address;
-    VkMemoryAllocateFlagsInfo address_flags = {
-        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
-        .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT
-    };
     VkMemoryAllocateInfo pool_alloc = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-        .pNext = pool_bda ? &address_flags : NULL,
         .allocationSize = OA_DEFAULT_BLOCK_SIZE,
         .memoryTypeIndex = mem_type
     };
@@ -1390,7 +1488,6 @@ static bool oa_suballoc_memory(Gpu *g, const VkMemoryRequirements *req, uint32_t
     pool->memory_type = mem_type;
     pool->is_linear = is_linear;
     pool->needs_map = needs_map;
-    pool->has_bda = pool_bda;
     pool->coherent = is_coherent;
     pool->active = true;
 
@@ -1423,7 +1520,6 @@ Buffer buffer_create(Gpu *g, const BufferDesc *desc) {
     VkBufferUsageFlags usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     if (desc->usage & BUF_DEVICE) {
         usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-        if (g->info.buffer_device_address) usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     }
     if (desc->usage & BUF_UNIFORM) usage |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
     if (desc->usage & BUF_INDIRECT) usage |= VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
@@ -1442,8 +1538,7 @@ Buffer buffer_create(Gpu *g, const BufferDesc *desc) {
     if (desc->host_visible && !s->coherent) {
         fail(g, "public mapping requires host-coherent memory"); goto bad;
     }
-    bool needs_bda = (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0;
-    if (!oa_suballoc_memory(g, &req, type, true, true, needs_bda, false, &s->alloc) ||
+    if (!oa_suballoc_memory(g, &req, type, true, true, false, false, VK_NULL_HANDLE, &s->alloc) ||
         vkBindBufferMemory(g->device, s->buffer, s->alloc.memory, s->alloc.offset) != VK_SUCCESS) {
         fail(g, "buffer allocation, binding, or mapping failed"); goto bad;
     }
@@ -1456,10 +1551,6 @@ Buffer buffer_create(Gpu *g, const BufferDesc *desc) {
     }
     s->segment_count = 1; s->segments[0] = (BufferSegment){.begin = 0, .end = s->size};
     s->writer_stages = VK_PIPELINE_STAGE_2_HOST_BIT; s->writer_access = VK_ACCESS_2_HOST_WRITE_BIT;
-    if (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) {
-        VkBufferDeviceAddressInfo address_info = { .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = s->buffer };
-        s->address = g->get_buffer_address(g->device, &address_info);
-    }
     if (!s->generation) s->generation = 1;
     return (Buffer){index, s->generation};
 bad:
@@ -1475,6 +1566,7 @@ Buffer buffer_device(Gpu *g, uint64_t size) {
 Buffer buffer_host(Gpu *g, uint64_t size) {
     return buffer_create(g, &(BufferDesc){ .size = size, .usage = BUF_DEVICE, .host_visible = true });
 }
+static UploadTicketStatus upload_ticket_result(Gpu *g, UploadTicket ticket, bool wait, uint64_t timeout_ns);
 void buffer_destroy(Gpu *g, Buffer b) {
     if (!g) return;
     if (g->active_pass) { fail(g, "cannot destroy a buffer during a pass"); return; }
@@ -1492,7 +1584,33 @@ void buffer_destroy(Gpu *g, Buffer b) {
             fail(g, "arena backing buffers are owned by the GPU"); return;
         }
     }
-    if (!wait_and_retire(g)) return;
+    if (g->async_frames) {
+        for (uint32_t i = 0; i < MAX_UPLOAD_TICKETS; ++i) {
+            UploadTicketSlot *ut = &g->upload_tickets[i];
+            if (ut->state == 1 && ut->dst_buffer.index == b.index && ut->dst_buffer.gen == b.gen) {
+                (void)upload_ticket_result(g, (UploadTicket){i + 1u, ut->generation}, true, UINT64_MAX);
+            }
+        }
+        if (g->frame_active || g->frames[g->frame_slot].submitted) {
+            HostArena arena = {0};
+            RetiredDestroy *rd = host_arena_create(&arena, sizeof *rd) ? host_arena_push(&arena, sizeof *rd) : NULL;
+            if (rd) {
+                rd->arena = arena;
+                rd->buffer = s->buffer;
+                rd->alloc = s->alloc;
+                rd->state_arena = s->state_arena;
+                FrameSlot *frame = &g->frames[g->frame_slot];
+                rd->next = frame->retired_destroys;
+                frame->retired_destroys = rd;
+                uint32_t next = s->generation + 1u; if (!next) next = 1u;
+                memset(s, 0, sizeof *s); s->generation = next;
+                return;
+            }
+            host_arena_destroy(&arena);
+        }
+    } else if (!wait_and_retire(g)) {
+        return;
+    }
     host_arena_destroy(&s->state_arena);
     vkDestroyBuffer(g->device, s->buffer, NULL);
     oa_suballoc_free(g, &s->alloc);
@@ -1503,7 +1621,7 @@ BufferInfo buffer_info(const Gpu *g, Buffer b) {
     if (!g) return (BufferInfo){0};
     BufferSlot *s = slot((Gpu *)g, b);
     if (!s) return (BufferInfo){0};
-    return (BufferInfo){ .address = s->address, .size = s->size, .mapped = s->expose_mapping ? s->mapped : NULL };
+    return (BufferInfo){ .size = s->size, .mapped = s->expose_mapping ? s->mapped : NULL };
 }
 
 static bool range_slot(Gpu *g, Range r, BufferSlot **out) {
@@ -1600,7 +1718,6 @@ UploadTicket upload_buffer_async(Gpu *g, Range dst, const void *data) {
     if (index == MAX_UPLOAD_TICKETS) { fail(g, "asynchronous upload ticket capacity exceeded"); return UPLOAD_TICKET_NIL; }
     UploadTicketSlot *s = &g->upload_tickets[index];
     if (!s->generation) s->generation = 1;
-    void *mapped = NULL;
     VkBufferCreateInfo bc = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = dst.size,
         .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
     if (vkCreateBuffer(g->device, &bc, NULL, &s->staging) != VK_SUCCESS) {
@@ -1609,22 +1726,22 @@ UploadTicket upload_buffer_async(Gpu *g, Range dst, const void *data) {
     VkMemoryRequirements req; vkGetBufferMemoryRequirements(g->device, s->staging, &req);
     bool coherent = false; uint32_t type = memory_type(g, req.memoryTypeBits, &coherent);
     if (type == UINT32_MAX) { fail(g, "no host-visible upload staging memory"); goto bad; }
-    VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-        .allocationSize = req.size, .memoryTypeIndex = type};
-    if (backend_allocate_memory(g, &ai, &s->memory) != VK_SUCCESS ||
-        vkBindBufferMemory(g->device, s->staging, s->memory, 0) != VK_SUCCESS ||
-        vkMapMemory(g->device, s->memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) {
+    if (!oa_suballoc_memory(g, &req, type, true, true, false, false, VK_NULL_HANDLE, &s->alloc) ||
+        vkBindBufferMemory(g->device, s->staging, s->alloc.memory, s->alloc.offset) != VK_SUCCESS) {
         fail(g, "asynchronous upload staging allocation failed"); goto bad;
     }
-    memcpy(mapped, data, (size_t)dst.size);
-    if (!coherent) {
+    memcpy(s->alloc.mapped, data, (size_t)dst.size);
+    if (!coherent || !s->alloc.coherent) {
+        VkDeviceSize atom = g->properties.limits.nonCoherentAtomSize ? g->properties.limits.nonCoherentAtomSize : 1u;
+        VkDeviceSize start = s->alloc.offset & ~(atom - 1u);
+        VkDeviceSize end = oa_align_up_size(s->alloc.offset + dst.size, atom);
+        if (end > s->alloc.pool_size) end = s->alloc.pool_size;
         VkMappedMemoryRange range = {.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
-            .memory = s->memory, .offset = 0, .size = VK_WHOLE_SIZE};
+            .memory = s->alloc.memory, .offset = start, .size = end - start};
         if (vkFlushMappedMemoryRanges(g->device, 1, &range) != VK_SUCCESS) {
             fail(g, "asynchronous upload staging flush failed"); goto bad;
         }
     }
-    vkUnmapMemory(g->device, s->memory); mapped = NULL;
     VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     if (vkCreateFence(g->device, &fi, NULL, &s->fence) != VK_SUCCESS) {
         fail(g, "asynchronous upload fence creation failed"); goto bad;
@@ -1663,14 +1780,13 @@ UploadTicket upload_buffer_async(Gpu *g, Range dst, const void *data) {
         }
         goto bad;
     }
-    s->state = 1; s->bytes = dst.size; g->upload_in_flight_bytes += dst.size;
+    s->state = 1; s->dst_buffer = dst.buffer; s->bytes = dst.size; g->upload_in_flight_bytes += dst.size;
     target->writer_stages |= VK_PIPELINE_STAGE_2_COPY_BIT;
     target->writer_access |= VK_ACCESS_2_TRANSFER_WRITE_BIT;
     buffer_record_write(target, dst, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
     g->stats.barriers_emitted += 2;
     return (UploadTicket){index + 1, s->generation};
 bad:
-    if (mapped) vkUnmapMemory(g->device, s->memory);
     upload_retire_resources(g, s);
     return UPLOAD_TICKET_NIL;
 }
@@ -1705,6 +1821,30 @@ Upload *begin_upload(Gpu *g) {
 void end_upload(Upload *u) {
     if (!u) return;
     Gpu *g = u->gpu;
+    VkMappedMemoryRange ranges[64];
+    uint32_t range_count = 0;
+    VkDeviceSize atom = g->properties.limits.nonCoherentAtomSize ? g->properties.limits.nonCoherentAtomSize : 1u;
+    for (uint32_t i = 1; i < BUFFER_CAPACITY; ++i) {
+        BufferSlot *s = &g->buffers[i];
+        if (!s->buffer || !s->flush_pending) continue;
+        s->flush_pending = false;
+        if (s->coherent) continue;
+        VkDeviceSize start = (s->alloc.offset + s->flush_lo) & ~(atom - 1u);
+        VkDeviceSize end = oa_align_up_size(s->alloc.offset + s->flush_hi, atom);
+        if (end > s->alloc.pool_size) end = s->alloc.pool_size;
+        ranges[range_count++] = (VkMappedMemoryRange){
+            .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+            .memory = s->alloc.memory, .offset = start, .size = end - start
+        };
+        if (range_count == 64u) {
+            if (vkFlushMappedMemoryRanges(g->device, range_count, ranges) != VK_SUCCESS)
+                fail(g, "vkFlushMappedMemoryRanges failed");
+            range_count = 0;
+        }
+    }
+    if (range_count > 0 && vkFlushMappedMemoryRanges(g->device, range_count, ranges) != VK_SUCCESS) {
+        fail(g, "vkFlushMappedMemoryRanges failed");
+    }
     g->upload_open = false;
     host_arena_reset_to(&g->frame_arena, 0);
 }
@@ -1713,7 +1853,11 @@ void upload_buffer(Upload *u, Range dst, const void *data) {
     Gpu *g = u->gpu; BufferSlot *s;
     if (!data || !range_slot(g, dst, &s)) { if (!data) fail(g, "null upload data"); return; }
     memcpy((char *)s->mapped + (size_t)dst.offset, data, (size_t)dst.size);
-    (void)flush(g, s);
+    if (!s->coherent) {
+        uint64_t hi = dst.offset + dst.size;
+        if (!s->flush_pending) { s->flush_lo = dst.offset; s->flush_hi = hi; s->flush_pending = true; }
+        else { if (dst.offset < s->flush_lo) s->flush_lo = dst.offset; if (hi > s->flush_hi) s->flush_hi = hi; }
+    }
     s->writer_stages |= VK_PIPELINE_STAGE_2_HOST_BIT;
     s->writer_access |= VK_ACCESS_2_HOST_WRITE_BIT;
     buffer_record_write(s, dst, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_WRITE_BIT);
@@ -1725,7 +1869,11 @@ void copy_buffer(Upload *u, Range src, Range dst) {
     if (!range_slot(g, src, &a) || !range_slot(g, dst, &b) || !invalidate(g, a)) return;
     memmove((char *)b->mapped + (size_t)dst.offset,
             (char *)a->mapped + (size_t)src.offset, (size_t)src.size);
-    (void)flush(g, b);
+    if (!b->coherent) {
+        uint64_t hi = dst.offset + dst.size;
+        if (!b->flush_pending) { b->flush_lo = dst.offset; b->flush_hi = hi; b->flush_pending = true; }
+        else { if (dst.offset < b->flush_lo) b->flush_lo = dst.offset; if (hi > b->flush_hi) b->flush_hi = hi; }
+    }
     b->writer_stages |= VK_PIPELINE_STAGE_2_HOST_BIT;
     b->writer_access |= VK_ACCESS_2_HOST_WRITE_BIT;
     buffer_record_write(b, dst, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_WRITE_BIT);
@@ -1788,10 +1936,10 @@ static bool spirv_supported(const Gpu *g, const uint32_t *code, size_t words, bo
     for (size_t i = 5; i < words;) {
         uint32_t instruction = code[i], length = instruction >> 16, opcode = instruction & 0xffffu;
         if (!length || length > words - i) return false;
-        // OpCapability PhysicalStorageBufferAddresses requires enabled BDA.
+        // OpCapability PhysicalStorageBufferAddresses is unsupported (BDA disabled).
         if (opcode == 17 && length >= 2 &&
             ((code[i + 1] == 4427 && !g->info.shader_draw_parameters) ||
-             (code[i + 1] == 5347 && !g->info.buffer_device_address) ||
+             (code[i + 1] == 5347) ||
              (code[i + 1] == 9 && !g->info.shader_float16) ||
              (code[i + 1] == 4439 && !g->info.multiview) ||
              (code[i + 1] >= 5301 && code[i + 1] <= 5312 && !g->bindless))) return false;
@@ -2631,7 +2779,19 @@ Image image_create(Gpu *g, const ImageDesc *desc) {
         fail(g, "image '%s' %ux%u: vkCreateImage failed (%d)", name, w, h, (int)created);
         return IMAGE_NIL;
     }
-    VkMemoryRequirements req; vkGetImageMemoryRequirements(g->device, s->image, &req);
+    VkMemoryDedicatedRequirements ded_req = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS
+    };
+    VkMemoryRequirements2 req2 = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+        .pNext = &ded_req
+    };
+    VkImageMemoryRequirementsInfo2 req_info = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
+        .image = s->image
+    };
+    vkGetImageMemoryRequirements2(g->device, &req_info, &req2);
+    VkMemoryRequirements req = req2.memoryRequirements;
     uint32_t memory = UINT32_MAX; int best = -1;
     for (uint32_t i = 0; i < g->memory_properties.memoryTypeCount; ++i) {
         if (!(req.memoryTypeBits & (1u << i))) continue;
@@ -2644,7 +2804,9 @@ Image image_create(Gpu *g, const ImageDesc *desc) {
     if (memory == UINT32_MAX) { fail(g, "image '%s': no compatible memory type", name); goto bad_image; }
     bool is_lazy = (g->memory_properties.memoryTypes[memory].propertyFlags &
                     VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) != 0;
-    if (!oa_suballoc_memory(g, &req, memory, false, false, false, is_lazy, &s->alloc) ||
+    bool force_dedicated = ded_req.requiresDedicatedAllocation || ded_req.prefersDedicatedAllocation;
+    if (!oa_suballoc_memory(g, &req, memory, false, false, is_lazy,
+                            force_dedicated, force_dedicated ? s->image : VK_NULL_HANDLE, &s->alloc) ||
         vkBindImageMemory(g->device, s->image, s->alloc.memory, s->alloc.offset) != VK_SUCCESS) {
         fail(g, "image '%s': allocation or binding failed", name);
         goto bad_image;
@@ -2682,7 +2844,75 @@ static bool destroy_image(Gpu *g, Image img) {
     if (g->active_pass) { fail(g, "cannot destroy an image during a pass"); return false; }
     ImageSlot *s = &g->images[img.index];
     if (s->swapchain_image) { fail(g, "swapchain images are owned by the GPU"); return false; }
-    if (!wait_and_retire(g)) return false;
+    if (g->async_frames && !s->imported && (g->frame_active || g->frames[g->frame_slot].submitted)) {
+        uint32_t view_count = 0, fb_count = 0;
+        for (uint32_t i = 1; i < g->sampled_capacity; ++i)
+            if (g->sampled_descriptors[i].view && g->sampled_descriptors[i].sub.image.index == img.index &&
+                g->sampled_descriptors[i].sub.image.gen == img.gen) ++view_count;
+        for (uint32_t i = 1; i < g->storage_capacity; ++i)
+            if (g->storage_descriptors[i].view && g->storage_descriptors[i].sub.image.index == img.index &&
+                g->storage_descriptors[i].sub.image.gen == img.gen) ++view_count;
+        for (uint32_t i = 0; i < VIEW_CACHE_CAP; ++i) {
+            ViewCacheEntry *ve = &g->view_cache[i];
+            if (ve->occupied != 1 || ve->key.img_index != img.index || ve->key.img_gen != img.gen) continue;
+            ++view_count;
+            for (uint32_t j = 0; j < FB_CACHE_CAP; ++j) {
+                FbCacheEntry *fe = &g->fb_cache[j];
+                if (fe->occupied != 1) continue;
+                for (uint32_t k = 0; k < fe->key.view_count; ++k)
+                    if (fe->key.views[k] == ve->view) { ++fb_count; break; }
+            }
+        }
+        size_t need = sizeof(RetiredDestroy) + view_count * sizeof(VkImageView) + fb_count * sizeof(VkFramebuffer) + 32u;
+        HostArena arena = {0};
+        RetiredDestroy *rd = host_arena_create(&arena, need) ? host_arena_push(&arena, sizeof *rd) : NULL;
+        VkImageView *views = (rd && view_count) ? host_arena_push(&arena, view_count * sizeof *views) : NULL;
+        VkFramebuffer *fbs = (rd && fb_count) ? host_arena_push(&arena, fb_count * sizeof *fbs) : NULL;
+        if (rd && (!view_count || views) && (!fb_count || fbs)) {
+            rd->arena = arena; rd->image = s->image; rd->alloc = s->alloc; rd->state_arena = s->state_arena;
+            rd->views = views; rd->fbs = fbs;
+            for (uint32_t i = 1; i < g->sampled_capacity; ++i) {
+                DescriptorImage *d = &g->sampled_descriptors[i];
+                if (d->view && d->sub.image.index == img.index && d->sub.image.gen == img.gen) {
+                    rd->views[rd->view_count++] = d->view; *d = (DescriptorImage){0};
+                }
+            }
+            for (uint32_t i = 1; i < g->storage_capacity; ++i) {
+                DescriptorImage *d = &g->storage_descriptors[i];
+                if (d->view && d->sub.image.index == img.index && d->sub.image.gen == img.gen) {
+                    rd->views[rd->view_count++] = d->view; *d = (DescriptorImage){0};
+                }
+            }
+            for (uint32_t i = 0; i < VIEW_CACHE_CAP; ++i) {
+                ViewCacheEntry *ve = &g->view_cache[i];
+                if (ve->occupied != 1 || ve->key.img_index != img.index || ve->key.img_gen != img.gen) continue;
+                VkImageView dead = ve->view;
+                for (uint32_t j = 0; j < FB_CACHE_CAP; ++j) {
+                    FbCacheEntry *fe = &g->fb_cache[j];
+                    if (fe->occupied != 1) continue;
+                    bool match = false;
+                    for (uint32_t k = 0; k < fe->key.view_count; ++k)
+                        if (fe->key.views[k] == dead) { match = true; break; }
+                    if (match) {
+                        rd->fbs[rd->fb_count++] = fe->framebuffer;
+                        memset(&fe->key, 0, sizeof fe->key); fe->framebuffer = VK_NULL_HANDLE; fe->occupied = 2;
+                        if (g->fb_cache_count) g->fb_cache_count--;
+                    }
+                }
+                rd->views[rd->view_count++] = dead;
+                memset(&ve->key, 0, sizeof ve->key); ve->view = VK_NULL_HANDLE; ve->occupied = 2;
+                if (g->view_cache_count) g->view_cache_count--;
+            }
+            FrameSlot *frame = &g->frames[g->frame_slot];
+            rd->next = frame->retired_destroys;
+            frame->retired_destroys = rd;
+            uint32_t gen = s->generation + 1u; if (!gen) gen = 1;
+            *s = (ImageSlot){.generation = gen};
+            return true;
+        }
+        host_arena_destroy(&arena);
+    }
+    if ((!g->async_frames || s->imported) && !wait_and_retire(g)) return false;
 #ifdef __ANDROID__
     if (s->imported && !release_imported_image(g, s)) return false;
 #endif
@@ -2848,6 +3078,21 @@ ArenaStats arena_stats(const Gpu *g, Arena arena) {
     if (!g || arena < ARENA_DEVICE || arena > ARENA_STAGING) return (ArenaStats){0};
     return g->arena_counters[arena];
 }
+uint64_t arena_mark(const Gpu *g, Arena arena) {
+    if (!g || arena < ARENA_DEVICE || arena > ARENA_STAGING) return 0;
+    return g->arena_counters[arena].used;
+}
+bool arena_reset_to(Gpu *g, Arena arena, uint64_t mark) {
+    if (!g || arena < ARENA_DEVICE || arena > ARENA_STAGING) return false;
+    if (arena == ARENA_TRANSIENT && !g->frame_active) {
+        fail(g, "transient arena reset outside an active frame"); return false;
+    }
+    if (mark > g->arena_counters[arena].used) {
+        fail(g, "invalid arena mark"); return false;
+    }
+    g->arena_counters[arena].used = mark;
+    return true;
+}
 
 #ifdef VK_MOBILE_TEST
 #include <assert.h>
@@ -2862,6 +3107,15 @@ int main(void) {
     assert(arena_stats(g, ARENA_DEVICE).used == 96);
     Range alias = arena_alias(g, ARENA_DEVICE, a, 32, 16);
     assert(alias.buffer.index == a.buffer.index && alias.offset == a.offset && alias.size == 32);
+    uint64_t mark = arena_mark(g, ARENA_DEVICE); assert(mark == 96);
+    Range tmp_r = arena_alloc(g, ARENA_DEVICE, 64, 16);
+    assert(HANDLE_VALID(tmp_r.buffer) && arena_stats(g, ARENA_DEVICE).used == 160);
+    assert(arena_reset_to(g, ARENA_DEVICE, mark) && arena_stats(g, ARENA_DEVICE).used == 96);
+    assert(!arena_reset_to(g, ARENA_DEVICE, 160));
+    GpuMemoryStats mstats = {0};
+    assert(gpu_memory_stats(g, &mstats));
+    if (mstats.memory_budget_supported) assert(mstats.heaps[0].budget > 0);
+    gpu_trim(g);
     assert(!HANDLE_VALID(arena_alloc(g, ARENA_TRANSIENT, 16, 16).buffer));
     Range staging = arena_alloc(g, ARENA_STAGING, 16, 16);
     assert(HANDLE_VALID(staging.buffer));
@@ -3131,9 +3385,30 @@ static ImageSlot *transfer_image(Gpu *g, ImageSub sub, uint32_t required_usage,
 static ImageState *image_state(ImageSlot *s, ImageSub sub) {
     return &s->states[(size_t)sub.layer * s->mips + sub.mip];
 }
-static BufferSlot *transfer_staging(Gpu *g, size_t bytes) {
+static BufferSlot *transfer_staging(Gpu *g, size_t bytes, uint64_t *offset_out) {
+    *offset_out = 0;
     if (!bytes || bytes > g->arena_capacities[ARENA_STAGING]) {
         fail(g, "image transfer exceeds staging arena capacity"); return NULL;
+    }
+    VkDeviceSize atom = g->properties.limits.nonCoherentAtomSize ? g->properties.limits.nonCoherentAtomSize : 1u;
+    VkDeviceSize align = atom > 16u ? atom : 16u;
+    uint64_t used = (g->arena_counters[ARENA_STAGING].used + align - 1u) & ~(align - 1u);
+    if (used <= g->arena_capacities[ARENA_STAGING] &&
+        bytes <= g->arena_capacities[ARENA_STAGING] - used) {
+        if (!HANDLE_VALID(g->arena_buffers[ARENA_STAGING])) {
+            BufferDesc d = { .size = g->arena_capacities[ARENA_STAGING],
+                .usage = (BufferUsage)(BUF_DEVICE | BUF_UNIFORM | BUF_INDIRECT | BUF_VERTEX | BUF_INDEX),
+                .host_visible = true };
+            Buffer backing = buffer_create(g, &d);
+            if (HANDLE_VALID(backing)) {
+                g->arena_buffers[ARENA_STAGING] = backing;
+                g->arena_counters[ARENA_STAGING].reserved = g->arena_capacities[ARENA_STAGING];
+            }
+        }
+        if (HANDLE_VALID(g->arena_buffers[ARENA_STAGING])) {
+            *offset_out = used;
+            return &g->buffers[g->arena_buffers[ARENA_STAGING].index];
+        }
     }
     if (!HANDLE_VALID(g->transfer_staging)) {
         Buffer b = buffer_create(g, &(BufferDesc){ .size = g->arena_capacities[ARENA_STAGING],
@@ -3216,16 +3491,18 @@ static bool transfer_write_image(Gpu *g, ImageSub dst, const void *data, uint64_
     if (image->format == FMT_D24S8 && !image_state(image, dst)->defined) {
         fail(g, "D24S8 aspect uploads require initialized depth and stencil contents"); return false;
     }
-    BufferSlot *staging = transfer_staging(g, bytes);
+    uint64_t staging_offset = 0;
+    BufferSlot *staging = transfer_staging(g, bytes, &staging_offset);
     if (!staging) return false;
-    memcpy(staging->mapped, data, bytes);
+    memcpy((char *)staging->mapped + (size_t)staging_offset, data, bytes);
     if (!flush(g, staging)) return false;
     VkCommandBuffer command = transfer_begin(g);
     if (!command) return false;
     transfer_transition(g, command, image, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
     VkImageAspectFlags aspect = dst.stencil_only ? VK_IMAGE_ASPECT_STENCIL_BIT :
         depth_format(image->format) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
-    VkBufferImageCopy region = { .imageSubresource = { aspect, dst.mip, dst.layer, 1 },
+    VkBufferImageCopy region = { .bufferOffset = staging_offset,
+                                  .imageSubresource = { aspect, dst.mip, dst.layer, 1 },
                                   .imageExtent = {width, height, (image->depth >> dst.mip) ? (image->depth >> dst.mip) : 1} };
     vkCmdCopyBufferToImage(command, staging->buffer, image->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
     if (!transfer_submit(g, command)) return false;
@@ -3254,21 +3531,23 @@ Readback *readback_image_sync(Gpu *g, ImageSub src) {
     ImageSlot *image = transfer_image(g, src, IMG_XFER_SRC, &width, &height, &bytes);
     if (!image || bytes > UINT32_MAX) { if (image) fail(g, "image readback exceeds DataSpan capacity"); return NULL; }
     if (!image_state(image, src)->defined) { fail(g, "image contents undefined"); return NULL; }
-    BufferSlot *staging = transfer_staging(g, bytes);
+    uint64_t staging_offset = 0;
+    BufferSlot *staging = transfer_staging(g, bytes, &staging_offset);
     if (!staging) return NULL;
     VkCommandBuffer command = transfer_begin(g);
     if (!command) return NULL;
     transfer_transition(g, command, image, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
     VkImageAspectFlags aspect = src.stencil_only ? VK_IMAGE_ASPECT_STENCIL_BIT :
         depth_format(image->format) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
-    VkBufferImageCopy region = { .imageSubresource = {aspect, src.mip, src.layer, 1},
+    VkBufferImageCopy region = { .bufferOffset = staging_offset,
+                                  .imageSubresource = {aspect, src.mip, src.layer, 1},
                                   .imageExtent = {width, height, (image->depth >> src.mip) ? (image->depth >> src.mip) : 1} };
     vkCmdCopyImageToBuffer(command, image->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, staging->buffer, 1, &region);
     VkBufferMemoryBarrier2 barrier = { .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
         .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT, .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
         .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT, .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .buffer = staging->buffer, .offset = 0, .size = bytes };
+        .buffer = staging->buffer, .offset = staging_offset, .size = bytes };
     VkDependencyInfo dep = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
                               .bufferMemoryBarrierCount = 1, .pBufferMemoryBarriers = &barrier };
     pipeline_barrier(g, command, &dep); ++g->stats.barriers_emitted;
@@ -3285,7 +3564,7 @@ Readback *readback_image_sync(Gpu *g, ImageSub src) {
     void *data = host_arena_push(&arena, bytes);
     if (!r || !data) { host_arena_destroy(&arena); fail(g, "readback arena exhausted"); return NULL; }
     r->owner = g; r->arena = arena; r->bytes = data; r->size = bytes;
-    memcpy(data, staging->mapped, bytes);
+    memcpy(data, (char *)staging->mapped + (size_t)staging_offset, bytes);
     r->next = g->readbacks; g->readbacks = r;
     return r;
 }

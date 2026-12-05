@@ -1255,6 +1255,8 @@ void     gpu_cmd_end_compute(GpuCmd *cmd, Pass *p);
 bool     gpu_cmd_end_and_submit(Gpu *g, GpuCmd *cmd);
 VkImage  gpu_raw_image(const Gpu *g, Image img);
 VkBuffer gpu_raw_buffer(const Gpu *g, Buffer b);
+void     gpu_mark_image_layout(Gpu *g, Image img, VkImageLayout layout,
+                               VkPipelineStageFlags2 stages, VkAccessFlags2 access);
 
 // Resolves (pipe, state, pass format) to a cached static VkPipeline and binds
 // it. This never emits a vkCmdSet*EXT call.

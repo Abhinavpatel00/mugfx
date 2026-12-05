@@ -23,7 +23,7 @@ MU_LIB  ?= ../desktop/external/mu_lib
 LDLIBS  ?= -lvulkan -lm
 INC     := -I. -I$(VULKAN) -I$(MU_LIB)
 
-OBJ := vk_mobile.o pass_cache.o
+OBJ := vk_mobile.o fg_mobile.o pass_cache.o
 
 all: libvk_mobile.a
 
@@ -32,6 +32,9 @@ vk_mobile.o: vk_mobile.c vk_mobile.h draw_count_expand_spv.inc android_ycbcr_spv
 
 pass_cache.o: pass_cache.c vk_mobile.h
 	$(CC) $(CFLAGS) $(INC) -c pass_cache.c -o $@
+
+fg_mobile.o: fg_mobile.c fg_mobile.h vk_mobile.h
+	$(CC) $(CFLAGS) $(INC) -c fg_mobile.c -o $@
 
 libvk_mobile.a: $(OBJ)
 	$(AR) rcs $@ $^
@@ -48,8 +51,8 @@ spirv_reflect.o: external/spirv-reflect/spirv_reflect.c external/spirv-reflect/s
 libvk_mobile_reflect.a: vk_mobile_reflect.o pass_cache.o spirv_reflect.o
 	$(AR) rcs $@ $^
 
-syntax: vk_mobile.c pass_cache.c
-	$(CC) $(CFLAGS) $(INC) -fsyntax-only vk_mobile.c pass_cache.c
+syntax: vk_mobile.c fg_mobile.c pass_cache.c
+	$(CC) $(CFLAGS) $(INC) -fsyntax-only vk_mobile.c fg_mobile.c pass_cache.c
 
 pc_test: pass_cache.c vk_mobile.h
 	$(CC) $(CFLAGS) $(INC) -DMU_PASS_CACHE_TEST pass_cache.c -o $@

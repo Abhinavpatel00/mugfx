@@ -400,7 +400,7 @@ struct Pass {
     PassFormat format;
     uint32_t dispatches, draws, pipeline_binds, barriers, subpass_first_draw;
     SplitPassStats split_stats;
-    bool failed, graphics, depth_read_only, graphics_storage_write, compute_indirect_read;
+    bool failed, graphics, depth_read_only, graphics_storage_write, compute_indirect_read, manual_mode;
     bool owns_render_pass, owns_continuation_pass, owns_framebuffer;
     uint32_t width, height;
     VkRenderPass render_pass, continuation_pass;
@@ -2457,6 +2457,8 @@ void bind_pipe(Pass *p, Pipe pipe) {
     if (!s || s->graphics != p->graphics) {
         fail(p->gpu, "pipeline variant is incompatible with active pass"); p->failed = true; return;
     }
+    if (p->manual_mode && p->graphics && !HANDLE_VALID(p->pipe) && s->state.samples == p->state.samples)
+        p->state = s->state;
     VkPipeline pipeline = p->graphics ? find_pipeline_variant(p->gpu, s, pipe, p->state, p->format) : s->pipeline;
     if (!pipeline || ((p->depth_read_only || (p->format.depth_read_only_mask & (1u << p->subpass_index))) && p->state.depth_write)) {
         fail(p->gpu, "pipeline variant is incompatible with active pass"); p->failed = true; return;
@@ -4955,6 +4957,7 @@ void set_state(Pass *p, DrawState state) {
 static bool declared_buffer(Pass *p, Range range, BufferAccessKind kind, BufferSlot **slot_out) {
     BufferSlot *buffer;
     if (!range_slot(p->gpu, range, &buffer)) return false;
+    if (p->manual_mode) { *slot_out = buffer; return true; }
     for (uint32_t i = 0; i < p->buffer_use_count; ++i) {
         BufferUse use = p->buffer_uses[i];
         if ((use.kind == kind || (use.kind == BUFFER_ACCESS_SHADER &&
@@ -6071,7 +6074,7 @@ static void bind_fixed_image(Pass *p, ImageSub sub, bool storage) {
     }
     ImageSlot *image = &g->images[sub.image.index];
     uint32_t mips = sub.mip_count ? sub.mip_count : 1, layers = sub.layer_count ? sub.layer_count : 1;
-    bool declared = false;
+    bool declared = p->manual_mode;
     for (uint32_t i = 0; i < p->image_use_count; ++i) {
         ImageUse use = p->image_uses[i];
         uint32_t um = use.image.mip_count ? use.image.mip_count : 1;
@@ -6573,3 +6576,300 @@ static bool release_imported_image(Gpu *g, ImageSlot *image) {
     return transfer_submit(g, command);
 }
 #endif
+
+struct GpuCmd {
+    Gpu *gpu;
+    VkCommandBuffer command;
+    HostArena arena;
+    RetiredPass *passes;
+    Pass *active_subpass;
+    Pass scratch_pass;
+    bool failed;
+};
+
+VkImage gpu_raw_image(const Gpu *g, Image img) {
+    if (!g || !img.index || img.index >= IMAGE_CAPACITY) return VK_NULL_HANDLE;
+    const ImageSlot *s = &g->images[img.index];
+    return s->image && s->generation == img.gen ? s->image : VK_NULL_HANDLE;
+}
+VkBuffer gpu_raw_buffer(const Gpu *g, Buffer b) {
+    if (!g || !b.index || b.index >= BUFFER_CAPACITY) return VK_NULL_HANDLE;
+    const BufferSlot *s = &g->buffers[b.index];
+    return s->buffer && s->generation == b.gen ? s->buffer : VK_NULL_HANDLE;
+}
+void gpu_mark_image_layout(Gpu *g, Image img, VkImageLayout layout,
+                           VkPipelineStageFlags2 stages, VkAccessFlags2 access) {
+    if (!g || !img.index || img.index >= IMAGE_CAPACITY) return;
+    ImageSlot *s = &g->images[img.index];
+    if (!s->image || s->generation != img.gen || !s->states) return;
+    for (uint32_t i = 0; i < s->mips * s->layers; ++i) {
+        s->states[i].layout = layout;
+        s->states[i].stages = stages;
+        s->states[i].access = access;
+    }
+}
+GpuCmd *gpu_cmd_begin(Gpu *g) {
+    if (!g || g->active_pass || g->upload_open) {
+        fail(g, "cannot begin explicit command buffer during active pass or upload");
+        return NULL;
+    }
+    HostArena arena = {0};
+    if (!host_arena_create(&arena, sizeof(GpuCmd) + 256u)) { fail(g, "command arena allocation failed"); return NULL; }
+    GpuCmd *cmd = host_arena_push(&arena, sizeof *cmd);
+    if (!cmd) { host_arena_destroy(&arena); fail(g, "command arena exhausted"); return NULL; }
+    cmd->gpu = g;
+    cmd->arena = arena;
+    cmd->command = transfer_begin(g);
+    if (!cmd->command) { host_arena_destroy(&arena); return NULL; }
+    return cmd;
+}
+void gpu_cmd_barrier(GpuCmd *cmd, const VkDependencyInfo *dep) {
+    if (!cmd || cmd->failed || !dep || cmd->active_subpass) return;
+    pipeline_barrier(cmd->gpu, cmd->command, dep);
+    ++cmd->gpu->stats.barriers_emitted;
+}
+Pass *gpu_cmd_begin_compute(GpuCmd *cmd, Pipe pipe) {
+    if (!cmd || cmd->failed || cmd->active_subpass) return NULL;
+    Gpu *g = cmd->gpu;
+    PipeSlot *ps = pipe_slot(g, pipe);
+    if (!ps || ps->graphics) { fail(g, "invalid compute pipeline"); cmd->failed = true; return NULL; }
+    Pass *p = &cmd->scratch_pass;
+    memset(p, 0, sizeof *p);
+    p->gpu = g; p->command = cmd->command; p->manual_mode = true; p->graphics = false; p->pipe = pipe;
+    vkCmdBindPipeline(p->command, VK_PIPELINE_BIND_POINT_COMPUTE, ps->pipeline);
+    if (g->bindless) vkCmdBindDescriptorSets(p->command, VK_PIPELINE_BIND_POINT_COMPUTE, g->pipeline_layout,
+                                               0, 3, g->descriptor_sets, 0, NULL);
+    ++p->pipeline_binds;
+    cmd->active_subpass = p;
+    return p;
+}
+void gpu_cmd_end_compute(GpuCmd *cmd, Pass *p) {
+    if (!cmd || !p || cmd->active_subpass != p) return;
+    Gpu *g = cmd->gpu;
+    if (p->failed) cmd->failed = true;
+    VkCommandBuffer saved = p->command;
+    p->command = VK_NULL_HANDLE;
+    RetiredPass *retired = copy_pass_lifetime(p);
+    p->command = saved;
+    if (retired) { retired->next = cmd->passes; cmd->passes = retired; }
+    g->stats.dispatches += p->dispatches;
+    g->stats.pipeline_binds += p->pipeline_binds;
+    cmd->active_subpass = NULL;
+}
+Pass *gpu_cmd_begin_graphics(GpuCmd *cmd, const GpuRenderPassDesc *d) {
+    if (!cmd || cmd->failed || cmd->active_subpass || !d) return NULL;
+    Gpu *g = cmd->gpu;
+    if (!d->width || !d->height || d->color_count > MAX_COLOR_ATTACHMENTS || (!d->color_count && !d->has_depth)) {
+        fail(g, "invalid explicit render pass dimensions or attachments"); cmd->failed = true; return NULL;
+    }
+    Pass *p = &cmd->scratch_pass;
+    memset(p, 0, sizeof *p);
+    p->gpu = g; p->command = cmd->command; p->manual_mode = true; p->graphics = true;
+    p->width = d->width; p->height = d->height;
+    p->subpass_count = d->subpass_count ? d->subpass_count : 1u;
+    if (p->subpass_count > MAX_SUBPASSES) { fail(g, "too many subpasses"); cmd->failed = true; return NULL; }
+    if (d->subpass_count) memcpy(p->subpasses, d->subpasses, d->subpass_count * sizeof(SubpassDesc));
+
+    PassFormat format = { .color_count = (uint8_t)d->color_count, .view_mask = d->view_mask };
+    uint32_t view_span = 1u;
+    if (d->view_mask) {
+        uint32_t m = d->view_mask;
+        while (m >>= 1u) ++view_span;
+    }
+    VkAttachmentDescription attachments[2 * MAX_COLOR_ATTACHMENTS + 2];
+    VkAttachmentReference resolves[MAX_COLOR_ATTACHMENTS];
+    VkClearValue clears[2 * MAX_COLOR_ATTACHMENTS + 2];
+    uint32_t count = 0; bool any_resolve = false;
+    SampleCount pass_samples = 0;
+
+    for (uint32_t i = 0; i < d->color_count; ++i) {
+        const GpuRenderPassAttach *a = &d->colors[i];
+        ImageSlot *s = (a->image.image.index && a->image.image.index < IMAGE_CAPACITY) ? &g->images[a->image.image.index] : NULL;
+        if (!s || !s->image || s->generation != a->image.image.gen) {
+            fail(g, "invalid explicit color attachment"); cmd->failed = true; return NULL;
+        }
+        if (!pass_samples) pass_samples = s->samples;
+        format.colors[i] = s->format;
+        if (a->resolve_mode != RESOLVE_NONE) format.resolve_mask |= (uint8_t)(1u << i);
+        bool vc = false;
+        p->views[p->view_count] = cached_image_view(g, s, a->image.image, a->image.mip, 1, a->image.layer, view_span,
+            d->view_mask ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, &vc);
+        if (!p->views[p->view_count]) { fail(g, "color attachment view creation failed"); cmd->failed = true; return NULL; }
+        p->view_cached[p->view_count++] = vc;
+        VkAttachmentLoadOp load = a->load == VM_LOAD ? VK_ATTACHMENT_LOAD_OP_LOAD :
+            a->load == VM_CLEAR ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        VkAttachmentStoreOp store = a->store == VM_STORE_DISCARD ? VK_ATTACHMENT_STORE_OP_DONT_CARE :
+            a->read_only && g->api_version >= VK_API_VERSION_1_3 ? VK_ATTACHMENT_STORE_OP_NONE : VK_ATTACHMENT_STORE_OP_STORE;
+        attachments[count] = (VkAttachmentDescription){
+            .format = image_format(s->format), .samples = (VkSampleCountFlagBits)s->samples,
+            .loadOp = load, .storeOp = store,
+            .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            .initialLayout = a->initial_layout, .finalLayout = a->final_layout
+        };
+        clears[count] = (VkClearValue){ .color = { .float32 = { a->clear[0], a->clear[1], a->clear[2], a->clear[3] } } };
+        ++count;
+    }
+    if (d->has_depth) {
+        const GpuRenderPassAttach *a = &d->depth;
+        ImageSlot *s = (a->image.image.index && a->image.image.index < IMAGE_CAPACITY) ? &g->images[a->image.image.index] : NULL;
+        if (!s || !s->image || s->generation != a->image.image.gen) {
+            fail(g, "invalid explicit depth attachment"); cmd->failed = true; return NULL;
+        }
+        if (!pass_samples) pass_samples = s->samples;
+        format.depth = s->format;
+        p->depth_read_only = a->read_only;
+        if (a->read_only) format.depth_read_only_mask = (uint8_t)((1u << p->subpass_count) - 1u);
+        VkImageAspectFlags aspect = VK_IMAGE_ASPECT_DEPTH_BIT | (s->format == FMT_D24S8 ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+        bool vc = false;
+        p->views[p->view_count] = cached_image_view(g, s, a->image.image, a->image.mip, 1, a->image.layer, view_span,
+            d->view_mask ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D, aspect, &vc);
+        if (!p->views[p->view_count]) { fail(g, "depth attachment view creation failed"); cmd->failed = true; return NULL; }
+        p->view_cached[p->view_count++] = vc;
+        VkAttachmentLoadOp load = a->load == VM_LOAD ? VK_ATTACHMENT_LOAD_OP_LOAD :
+            a->load == VM_CLEAR ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        VkAttachmentStoreOp store = a->store == VM_STORE_DISCARD ? VK_ATTACHMENT_STORE_OP_DONT_CARE :
+            a->read_only && g->api_version >= VK_API_VERSION_1_3 ? VK_ATTACHMENT_STORE_OP_NONE : VK_ATTACHMENT_STORE_OP_STORE;
+        attachments[count] = (VkAttachmentDescription){
+            .format = image_format(s->format), .samples = (VkSampleCountFlagBits)s->samples,
+            .loadOp = load, .storeOp = store,
+            .stencilLoadOp = s->format == FMT_D24S8 ? load : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+            .stencilStoreOp = s->format == FMT_D24S8 ? store : VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            .initialLayout = a->initial_layout, .finalLayout = a->final_layout
+        };
+        clears[count] = (VkClearValue){ .depthStencil = { .depth = a->clear[0], .stencil = 0 } };
+        ++count;
+    }
+    for (uint32_t i = 0; i < MAX_COLOR_ATTACHMENTS; ++i) resolves[i] = (VkAttachmentReference){ VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+    for (uint32_t i = 0; i < d->color_count; ++i) {
+        if (d->colors[i].resolve_mode == RESOLVE_NONE) continue;
+        const GpuRenderPassAttach *a = &d->colors[i];
+        ImageSlot *s = (a->resolve.image.index && a->resolve.image.index < IMAGE_CAPACITY) ? &g->images[a->resolve.image.index] : NULL;
+        if (!s || !s->image || s->generation != a->resolve.image.gen) {
+            fail(g, "invalid explicit resolve attachment"); cmd->failed = true; return NULL;
+        }
+        bool vc = false;
+        p->views[p->view_count] = cached_image_view(g, s, a->resolve.image, a->resolve.mip, 1, a->resolve.layer, view_span,
+            d->view_mask ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, &vc);
+        if (!p->views[p->view_count]) { fail(g, "resolve view creation failed"); cmd->failed = true; return NULL; }
+        p->view_cached[p->view_count++] = vc;
+        attachments[count] = (VkAttachmentDescription){
+            .format = image_format(s->format), .samples = VK_SAMPLE_COUNT_1_BIT,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            .initialLayout = a->initial_layout, .finalLayout = a->final_layout
+        };
+        resolves[i] = (VkAttachmentReference){ count, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+        ++count; any_resolve = true;
+    }
+    if (d->subpass_count) {
+        format.subpass_count = (uint8_t)p->subpass_count;
+        for (uint32_t s = 0; s < p->subpass_count; ++s) {
+            format.subpass_color_masks[s] = p->subpasses[s].color_write_mask;
+            format.subpass_input_masks[s] = p->subpasses[s].input_attach_mask;
+            if (p->subpasses[s].depth_read_only) format.depth_read_only_mask |= (uint8_t)(1u << s);
+        }
+        format.input_attachment_mask = format.subpass_input_masks[0];
+    }
+    RenderShape shape;
+    if (!render_shape_init(&shape, &format, pass_samples)) { fail(g, "invalid subpass topology"); cmd->failed = true; return NULL; }
+    if (any_resolve && p->subpass_count == 1) shape.subpasses[0].pResolveAttachments = resolves;
+    if (p->depth_read_only)
+        for (uint32_t sub = 0; sub < shape.subpass_count; ++sub) shape.depth[sub].layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+    uint32_t view_masks[MAX_SUBPASSES];
+    for (uint32_t i = 0; i < shape.subpass_count; ++i) view_masks[i] = format.view_mask;
+    VkRenderPassMultiviewCreateInfo multiview = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_MULTIVIEW_CREATE_INFO,
+        .pNext = shape.input_aspect_count ? &shape.input_aspect_info : NULL,
+        .subpassCount = shape.subpass_count, .pViewMasks = view_masks };
+    VkRenderPassCreateInfo render = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+        .pNext = format.view_mask ? (void *)&multiview : shape.input_aspect_count ? (void *)&shape.input_aspect_info : NULL,
+        .attachmentCount = count, .pAttachments = attachments, .subpassCount = shape.subpass_count, .pSubpasses = shape.subpasses,
+        .dependencyCount = shape.dependency_count, .pDependencies = shape.dependencies };
+    RpCacheKey rp_key = { .format = format, .samples = pass_samples, .attachment_count = count,
+        .any_resolve = any_resolve ? 1 : 0, .depth_read_only = p->depth_read_only ? 1 : 0 };
+    memcpy(rp_key.attachments, attachments, (size_t)count * sizeof *attachments);
+    if (cached_render_pass(g, &rp_key, &render, &p->render_pass, &p->owns_render_pass) != VK_SUCCESS ||
+        !cached_framebuffer(g, p->render_pass, d->width, d->height, count, p->views, &p->framebuffer, &p->owns_framebuffer)) {
+        fail(g, "explicit render pass or framebuffer creation failed"); cmd->failed = true; return NULL;
+    }
+    p->format = format;
+    p->state.samples = (uint8_t)pass_samples;
+    VkRenderPassBeginInfo rp_begin = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+        .renderPass = p->render_pass, .framebuffer = p->framebuffer,
+        .renderArea = { {0, 0}, {d->width, d->height} }, .clearValueCount = count, .pClearValues = clears };
+    vkCmdBeginRenderPass(p->command, &rp_begin, VK_SUBPASS_CONTENTS_INLINE);
+    p->viewport = (VkViewport){ 0.0f, 0.0f, (float)d->width, (float)d->height, 0.0f, 1.0f };
+    p->scissor = (VkRect2D){ {0, 0}, {d->width, d->height} };
+    vkCmdSetViewport(p->command, 0, 1, &p->viewport);
+    vkCmdSetScissor(p->command, 0, 1, &p->scissor);
+    if (g->bindless) vkCmdBindDescriptorSets(p->command, VK_PIPELINE_BIND_POINT_GRAPHICS, g->pipeline_layout,
+                                               0, 3, g->descriptor_sets, 0, NULL);
+    cmd->active_subpass = p;
+    return p;
+}
+void gpu_cmd_end_graphics(GpuCmd *cmd, Pass *p) {
+    if (!cmd || !p || cmd->active_subpass != p) return;
+    Gpu *g = cmd->gpu;
+    if (p->subpass_index + 1 < p->subpass_count) {
+        fail(g, "render pass ended before its final subpass"); p->failed = true;
+        while (++p->subpass_index < p->subpass_count) vkCmdNextSubpass(p->command, VK_SUBPASS_CONTENTS_INLINE);
+    }
+    vkCmdEndRenderPass(p->command);
+    if (p->failed) cmd->failed = true;
+    VkCommandBuffer saved = p->command;
+    p->command = VK_NULL_HANDLE;
+    RetiredPass *retired = copy_pass_lifetime(p);
+    p->command = saved;
+    if (retired) { retired->next = cmd->passes; cmd->passes = retired; }
+    g->stats.draw_calls += p->draws;
+    g->stats.pipeline_binds += p->pipeline_binds;
+    cmd->active_subpass = NULL;
+}
+bool gpu_cmd_end_and_submit(Gpu *g, GpuCmd *cmd) {
+    if (!g || !cmd || cmd->gpu != g) return false;
+    bool ok = !cmd->failed && !cmd->active_subpass && vkEndCommandBuffer(cmd->command) == VK_SUCCESS;
+    if (ok) {
+        VkSubmitInfo submit = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd->command };
+        VkResult r = vkQueueSubmit(g->queue, 1, &submit, VK_NULL_HANDLE);
+        if (r != VK_SUCCESS) { fail(g, "explicit command submission failed"); ok = false; }
+    } else {
+        fail(g, "explicit command buffer recording failed");
+    }
+    if (ok && g->async_frames && g->frame_active) {
+        FrameSlot *frame = &g->frames[g->frame_slot];
+        HostArena cmd_arena = {0};
+        RetiredPass *cmd_ret = host_arena_create(&cmd_arena, sizeof *cmd_ret) ? host_arena_push(&cmd_arena, sizeof *cmd_ret) : NULL;
+        if (cmd_ret) {
+            memset(cmd_ret, 0, sizeof *cmd_ret);
+            cmd_ret->arena = cmd_arena;
+            cmd_ret->command = cmd->command;
+            cmd_ret->next = cmd->passes;
+            cmd->passes = cmd_ret;
+            RetiredPass *tail = cmd->passes;
+            while (tail->next) tail = tail->next;
+            tail->next = frame->passes;
+            frame->passes = cmd->passes;
+            HostArena arena = cmd->arena;
+            host_arena_destroy(&arena);
+            return true;
+        }
+        host_arena_destroy(&cmd_arena);
+    }
+    if (ok) { ++g->stats.waits.queue_idle_calls; (void)vkQueueWaitIdle(g->queue); }
+    if (cmd->command) vkFreeCommandBuffers(g->device, g->command_pool, 1, &cmd->command);
+    RetiredPass *rp = cmd->passes;
+    while (rp) {
+        RetiredPass *next = rp->next;
+        for (uint32_t i = 0; i < 6; ++i) if (rp->pools[i]) vkDestroyDescriptorPool(g->device, rp->pools[i], NULL);
+        for (PassExtraPool *ep = rp->extra_pools; ep; ep = ep->next)
+            if (ep->pool) vkDestroyDescriptorPool(g->device, ep->pool, NULL);
+        destroy_pass_scratch(g, rp->scratch);
+        if (rp->framebuffer) vkDestroyFramebuffer(g->device, rp->framebuffer, NULL);
+        for (uint32_t i = 0; i < rp->view_count; ++i) vkDestroyImageView(g->device, rp->views[i], NULL);
+        if (rp->continuation_pass) vkDestroyRenderPass(g->device, rp->continuation_pass, NULL);
+        if (rp->render_pass) vkDestroyRenderPass(g->device, rp->render_pass, NULL);
+        HostArena a = rp->arena; host_arena_destroy(&a); rp = next;
+    }
+    HostArena arena = cmd->arena;
+    host_arena_destroy(&arena);
+    return ok;
+}

@@ -10,6 +10,10 @@
 #include <string.h>
 #include "mu/mu_vm_arena.h"
 #include "mu/mu_perf.h"
+#include "mu/mu_offset_allocator.h"
+#ifndef VK_MOBILE_EXTERNAL_OA
+#include "mu/mu_offset_allocator.c"
+#endif
 #ifdef VK_MOBILE_WITH_SHADERC
 #include <shaderc/shaderc.h>
 #endif
@@ -139,9 +143,39 @@ typedef struct ImageState {
     VkAccessFlags2 access;
     bool defined;
 } ImageState;
+#define OA_POOL_CAPACITY      64u
+#define OA_DEFAULT_BLOCK_SIZE (16u * 1024u * 1024u)
+#define OA_MAX_ALLOCS_PER_POOL 4096u
+
+typedef struct OaPool {
+    VkDeviceMemory memory;
+    void *mapped;
+    uint32_t size;
+    uint32_t memory_type;
+    uint32_t live_allocs;
+    bool is_linear;
+    bool needs_map;
+    bool has_bda;
+    bool coherent;
+    bool active;
+    OA_Allocator oa;
+} OaPool;
+
+typedef struct OaAllocHandle {
+    VkDeviceMemory memory;
+    VkDeviceSize offset;
+    VkDeviceSize size;
+    VkDeviceSize pool_size;
+    void *mapped;
+    uint32_t pool_index;
+    OA_Allocation oa_alloc;
+    bool dedicated;
+    bool coherent;
+} OaAllocHandle;
+
 typedef struct ImageSlot {
     VkImage image;
-    VkDeviceMemory memory;
+    OaAllocHandle alloc;
     char name[40];
     uint32_t generation;
     uint32_t width, height, depth, layers, mips, usage;
@@ -189,7 +223,7 @@ typedef struct BufferSegment {
 } BufferSegment;
 typedef struct BufferSlot {
     VkBuffer buffer;
-    VkDeviceMemory memory;
+    OaAllocHandle alloc;
     VkDeviceSize size;
     VkBufferUsageFlags usage;
     VkPipelineStageFlags2 writer_stages;
@@ -331,6 +365,7 @@ struct Gpu {
     uint32_t queue_family;
     VkPhysicalDeviceProperties properties;
     VkPhysicalDeviceMemoryProperties memory_properties;
+    OaPool oa_pools[OA_POOL_CAPACITY];
     BufferSlot buffers[BUFFER_CAPACITY];
     ViewCacheEntry view_cache[VIEW_CACHE_CAP];
     RpCacheEntry rp_cache[RP_CACHE_CAP];
@@ -1015,6 +1050,7 @@ static BufferSlot *slot(Gpu *g, Buffer b) {
 #ifdef __ANDROID__
 static bool release_imported_image(Gpu *g, ImageSlot *image);
 #endif
+static void oa_suballoc_free(Gpu *g, OaAllocHandle *h);
 static void invalidate_image_caches(Gpu *g, uint32_t img_index, uint32_t img_gen);
 static void destroy_gpu_caches(Gpu *g);
 
@@ -1142,7 +1178,7 @@ bool gpu_try_destroy(Gpu *g) {
         if (g->images[i].image && g->images[i].imported) (void)release_imported_image(g, &g->images[i]);
 #endif
         if (g->images[i].image && !g->images[i].swapchain_image) vkDestroyImage(g->device, g->images[i].image, NULL);
-        if (g->images[i].memory) backend_free_memory(g, g->images[i].memory);
+        if (g->images[i].alloc.memory) oa_suballoc_free(g, &g->images[i].alloc);
         host_arena_destroy(&g->images[i].state_arena);
     }
     if (g->swapchain) vkDestroySwapchainKHR(g->device, g->swapchain, NULL);
@@ -1158,9 +1194,16 @@ bool gpu_try_destroy(Gpu *g) {
     for (uint32_t i = 1; i < BUFFER_CAPACITY; ++i) {
         BufferSlot *s = &g->buffers[i];
         host_arena_destroy(&s->state_arena);
-        if (s->mapped) vkUnmapMemory(g->device, s->memory);
         if (s->buffer) vkDestroyBuffer(g->device, s->buffer, NULL);
-        if (s->memory) backend_free_memory(g, s->memory);
+        if (s->alloc.memory) oa_suballoc_free(g, &s->alloc);
+    }
+    for (uint32_t i = 0; i < OA_POOL_CAPACITY; ++i) {
+        OaPool *pool = &g->oa_pools[i];
+        if (!pool->active) continue;
+        oa_destroy(&pool->oa);
+        if (pool->mapped) vkUnmapMemory(g->device, pool->memory);
+        if (pool->memory) backend_free_memory(g, pool->memory);
+        memset(pool, 0, sizeof *pool);
     }
     if (g->command_pool) vkDestroyCommandPool(g->device, g->command_pool, NULL);
     if (g->device) vkDestroyDevice(g->device, NULL);
@@ -1193,15 +1236,183 @@ VkInstance gpu_raw_instance(const Gpu *g) { return g ? g->instance : VK_NULL_HAN
 const char *gpu_error(const Gpu *g) { return g ? g->error : "invalid GPU"; }
 
 static uint32_t memory_type(const Gpu *g, uint32_t supported, bool *coherent) {
+    uint32_t uma_coherent = UINT32_MAX;
+    uint32_t host_coherent = UINT32_MAX;
     uint32_t fallback = UINT32_MAX;
     for (uint32_t i = 0; i < g->memory_properties.memoryTypeCount; ++i) {
         VkMemoryPropertyFlags flags = g->memory_properties.memoryTypes[i].propertyFlags;
         if (!(supported & (1u << i)) || !(flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) continue;
-        if (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) { *coherent = true; return i; }
+        if (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) {
+            if ((flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) && uma_coherent == UINT32_MAX) uma_coherent = i;
+            if (host_coherent == UINT32_MAX) host_coherent = i;
+        }
         if (fallback == UINT32_MAX) fallback = i;
     }
+    if (uma_coherent != UINT32_MAX) { *coherent = true; return uma_coherent; }
+    if (host_coherent != UINT32_MAX) { *coherent = true; return host_coherent; }
     *coherent = false;
     return fallback;
+}
+
+static VkDeviceSize oa_align_up_size(VkDeviceSize v, VkDeviceSize align) {
+    if (align <= 1u) return v;
+    return (v + align - 1u) & ~(align - 1u);
+}
+
+static void oa_suballoc_free(Gpu *g, OaAllocHandle *h) {
+    if (!g || !h || !h->memory) return;
+    if (h->dedicated) {
+        if (h->mapped) vkUnmapMemory(g->device, h->memory);
+        backend_free_memory(g, h->memory);
+    } else if (h->pool_index < OA_POOL_CAPACITY) {
+        OaPool *pool = &g->oa_pools[h->pool_index];
+        if (pool->active) {
+            oa_free(&pool->oa, h->oa_alloc);
+            if (pool->live_allocs > 0) --pool->live_allocs;
+            if (pool->live_allocs == 0) {
+                oa_destroy(&pool->oa);
+                if (pool->mapped) vkUnmapMemory(g->device, pool->memory);
+                if (pool->memory) backend_free_memory(g, pool->memory);
+                memset(pool, 0, sizeof *pool);
+            }
+        }
+    }
+    memset(h, 0, sizeof *h);
+}
+
+static bool oa_suballoc_memory(Gpu *g, const VkMemoryRequirements *req, uint32_t mem_type,
+                               bool is_linear, bool needs_map, bool needs_bda, bool is_lazy,
+                               OaAllocHandle *out) {
+    memset(out, 0, sizeof *out);
+    bool is_coherent = (g->memory_properties.memoryTypes[mem_type].propertyFlags &
+                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+    VkDeviceSize align = req->alignment ? req->alignment : 1u;
+    if (!is_linear && g->properties.limits.bufferImageGranularity > align) {
+        align = g->properties.limits.bufferImageGranularity;
+    }
+    VkDeviceSize atom = g->properties.limits.nonCoherentAtomSize ? g->properties.limits.nonCoherentAtomSize : 1u;
+    if (!is_coherent && needs_map && atom > align) {
+        align = atom;
+    }
+    VkDeviceSize alloc_size = req->size;
+    if (!is_coherent && needs_map) {
+        alloc_size = oa_align_up_size(alloc_size, atom);
+    }
+
+    if (is_lazy || !req->size || alloc_size > (OA_DEFAULT_BLOCK_SIZE / 2u) || align > OA_DEFAULT_BLOCK_SIZE) {
+        VkMemoryAllocateFlagsInfo address_flags = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+            .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT
+        };
+        VkMemoryAllocateInfo alloc = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .pNext = needs_bda ? &address_flags : NULL,
+            .allocationSize = req->size,
+            .memoryTypeIndex = mem_type
+        };
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        void *mapped = NULL;
+        if (backend_allocate_memory(g, &alloc, &mem) != VK_SUCCESS) return false;
+        if (needs_map && vkMapMemory(g->device, mem, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) {
+            backend_free_memory(g, mem);
+            return false;
+        }
+        out->memory = mem;
+        out->offset = 0;
+        out->size = req->size;
+        out->pool_size = req->size;
+        out->mapped = mapped;
+        out->dedicated = true;
+        out->coherent = is_coherent;
+        return true;
+    }
+
+    for (uint32_t i = 0; i < OA_POOL_CAPACITY; ++i) {
+        OaPool *pool = &g->oa_pools[i];
+        if (!pool->active || pool->memory_type != mem_type || pool->is_linear != is_linear ||
+            pool->needs_map != needs_map || (needs_bda && !pool->has_bda)) {
+            continue;
+        }
+        OA_Allocation a = oa_allocate_aligned(&pool->oa, (oa_uint32)alloc_size, (oa_uint32)align);
+        if (a.offset != OA_NO_SPACE) {
+            ++pool->live_allocs;
+            out->memory = pool->memory;
+            out->offset = a.offset;
+            out->size = req->size;
+            out->pool_size = pool->size;
+            out->mapped = pool->mapped ? (void *)((char *)pool->mapped + a.offset) : NULL;
+            out->pool_index = i;
+            out->oa_alloc = a;
+            out->dedicated = false;
+            out->coherent = pool->coherent;
+            return true;
+        }
+    }
+
+    uint32_t free_idx = OA_POOL_CAPACITY;
+    for (uint32_t i = 0; i < OA_POOL_CAPACITY; ++i) {
+        if (!g->oa_pools[i].active) { free_idx = i; break; }
+    }
+    if (free_idx == OA_POOL_CAPACITY) return false;
+
+    bool pool_bda = is_linear && g->info.buffer_device_address;
+    VkMemoryAllocateFlagsInfo address_flags = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+        .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT
+    };
+    VkMemoryAllocateInfo pool_alloc = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = pool_bda ? &address_flags : NULL,
+        .allocationSize = OA_DEFAULT_BLOCK_SIZE,
+        .memoryTypeIndex = mem_type
+    };
+    VkDeviceMemory pool_mem = VK_NULL_HANDLE;
+    void *pool_mapped = NULL;
+    if (backend_allocate_memory(g, &pool_alloc, &pool_mem) != VK_SUCCESS) return false;
+    if (needs_map && vkMapMemory(g->device, pool_mem, 0, VK_WHOLE_SIZE, 0, &pool_mapped) != VK_SUCCESS) {
+        backend_free_memory(g, pool_mem);
+        return false;
+    }
+
+    OaPool *pool = &g->oa_pools[free_idx];
+    memset(pool, 0, sizeof *pool);
+    oa_init(&pool->oa, OA_DEFAULT_BLOCK_SIZE, OA_MAX_ALLOCS_PER_POOL);
+    if (!pool->oa.nodes || !pool->oa.free_nodes) {
+        oa_destroy(&pool->oa);
+        if (pool_mapped) vkUnmapMemory(g->device, pool_mem);
+        backend_free_memory(g, pool_mem);
+        memset(pool, 0, sizeof *pool);
+        return false;
+    }
+    pool->memory = pool_mem;
+    pool->mapped = pool_mapped;
+    pool->size = OA_DEFAULT_BLOCK_SIZE;
+    pool->memory_type = mem_type;
+    pool->is_linear = is_linear;
+    pool->needs_map = needs_map;
+    pool->has_bda = pool_bda;
+    pool->coherent = is_coherent;
+    pool->active = true;
+
+    OA_Allocation a = oa_allocate_aligned(&pool->oa, (oa_uint32)alloc_size, (oa_uint32)align);
+    if (a.offset == OA_NO_SPACE) {
+        oa_destroy(&pool->oa);
+        if (pool_mapped) vkUnmapMemory(g->device, pool_mem);
+        backend_free_memory(g, pool_mem);
+        memset(pool, 0, sizeof *pool);
+        return false;
+    }
+    pool->live_allocs = 1;
+    out->memory = pool->memory;
+    out->offset = a.offset;
+    out->size = req->size;
+    out->pool_size = pool->size;
+    out->mapped = pool->mapped ? (void *)((char *)pool->mapped + a.offset) : NULL;
+    out->pool_index = free_idx;
+    out->oa_alloc = a;
+    out->dedicated = false;
+    out->coherent = pool->coherent;
+    return true;
 }
 
 Buffer buffer_create(Gpu *g, const BufferDesc *desc) {
@@ -1231,16 +1442,13 @@ Buffer buffer_create(Gpu *g, const BufferDesc *desc) {
     if (desc->host_visible && !s->coherent) {
         fail(g, "public mapping requires host-coherent memory"); goto bad;
     }
-    VkMemoryAllocateFlagsInfo address_flags = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
-        .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT };
-    VkMemoryAllocateInfo alloc = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-        .pNext = (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) ? &address_flags : NULL,
-        .allocationSize = req.size, .memoryTypeIndex = type };
-    if (backend_allocate_memory(g, &alloc, &s->memory) != VK_SUCCESS ||
-        vkBindBufferMemory(g->device, s->buffer, s->memory, 0) != VK_SUCCESS ||
-        vkMapMemory(g->device, s->memory, 0, VK_WHOLE_SIZE, 0, &s->mapped) != VK_SUCCESS) {
+    bool needs_bda = (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0;
+    if (!oa_suballoc_memory(g, &req, type, true, true, needs_bda, false, &s->alloc) ||
+        vkBindBufferMemory(g->device, s->buffer, s->alloc.memory, s->alloc.offset) != VK_SUCCESS) {
         fail(g, "buffer allocation, binding, or mapping failed"); goto bad;
     }
+    s->mapped = s->alloc.mapped;
+    s->coherent = s->alloc.coherent;
     s->size = desc->size; s->usage = usage; s->expose_mapping = desc->host_visible;
     if (!host_arena_create(&s->state_arena, BUFFER_SEGMENT_CAPACITY * sizeof(BufferSegment)) ||
         !(s->segments = host_arena_push(&s->state_arena, BUFFER_SEGMENT_CAPACITY * sizeof(BufferSegment)))) {
@@ -1256,9 +1464,8 @@ Buffer buffer_create(Gpu *g, const BufferDesc *desc) {
     return (Buffer){index, s->generation};
 bad:
     host_arena_destroy(&s->state_arena);
-    if (s->mapped) vkUnmapMemory(g->device, s->memory);
     if (s->buffer) vkDestroyBuffer(g->device, s->buffer, NULL);
-    if (s->memory) backend_free_memory(g, s->memory);
+    if (s->alloc.memory) oa_suballoc_free(g, &s->alloc);
     { uint32_t gen = s->generation; memset(s, 0, sizeof *s); s->generation = gen; }
     return BUFFER_NIL;
 }
@@ -1287,9 +1494,8 @@ void buffer_destroy(Gpu *g, Buffer b) {
     }
     if (!wait_and_retire(g)) return;
     host_arena_destroy(&s->state_arena);
-    vkUnmapMemory(g->device, s->memory);
     vkDestroyBuffer(g->device, s->buffer, NULL);
-    backend_free_memory(g, s->memory);
+    oa_suballoc_free(g, &s->alloc);
     uint32_t next = s->generation + 1u; if (!next) next = 1u;
     memset(s, 0, sizeof *s); s->generation = next;
 }
@@ -1343,17 +1549,23 @@ static uint32_t buffer_barriers(BufferSlot *s, Range range, VkPipelineStageFlags
     }
     return n;
 }
+static VkMappedMemoryRange buffer_flush_range(const Gpu *g, const BufferSlot *s) {
+    VkDeviceSize atom = g->properties.limits.nonCoherentAtomSize ? g->properties.limits.nonCoherentAtomSize : 1u;
+    VkDeviceSize start = s->alloc.offset & ~(atom - 1u);
+    VkDeviceSize end = oa_align_up_size(s->alloc.offset + s->alloc.size, atom);
+    if (end > s->alloc.pool_size) end = s->alloc.pool_size;
+    return (VkMappedMemoryRange){ .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+                                  .memory = s->alloc.memory, .offset = start, .size = end - start };
+}
 static bool flush(Gpu *g, BufferSlot *s) {
     if (s->coherent) return true;
-    VkMappedMemoryRange r = { .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
-                               .memory = s->memory, .offset = 0, .size = VK_WHOLE_SIZE };
+    VkMappedMemoryRange r = buffer_flush_range(g, s);
     if (vkFlushMappedMemoryRanges(g->device, 1, &r) == VK_SUCCESS) return true;
     fail(g, "vkFlushMappedMemoryRanges failed"); return false;
 }
 static bool invalidate(Gpu *g, BufferSlot *s) {
     if (s->coherent) return true;
-    VkMappedMemoryRange r = { .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
-                               .memory = s->memory, .offset = 0, .size = VK_WHOLE_SIZE };
+    VkMappedMemoryRange r = buffer_flush_range(g, s);
     if (vkInvalidateMappedMemoryRanges(g->device, 1, &r) == VK_SUCCESS) return true;
     fail(g, "vkInvalidateMappedMemoryRanges failed"); return false;
 }
@@ -2430,12 +2642,11 @@ Image image_create(Gpu *g, const ImageDesc *desc) {
         if (score > best) { best = score; memory = i; }
     }
     if (memory == UINT32_MAX) { fail(g, "image '%s': no compatible memory type", name); goto bad_image; }
-    VkMemoryAllocateInfo alloc = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-        .allocationSize = req.size, .memoryTypeIndex = memory };
-    VkResult bound = backend_allocate_memory(g, &alloc, &s->memory);
-    if (bound == VK_SUCCESS) bound = vkBindImageMemory(g->device, s->image, s->memory, 0);
-    if (bound != VK_SUCCESS) {
-        fail(g, "image '%s': allocation or binding failed (%d)", name, (int)bound);
+    bool is_lazy = (g->memory_properties.memoryTypes[memory].propertyFlags &
+                    VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) != 0;
+    if (!oa_suballoc_memory(g, &req, memory, false, false, false, is_lazy, &s->alloc) ||
+        vkBindImageMemory(g->device, s->image, s->alloc.memory, s->alloc.offset) != VK_SUCCESS) {
+        fail(g, "image '%s': allocation or binding failed", name);
         goto bad_image;
     }
     if (layers > SIZE_MAX / mips || (size_t)layers * mips > SIZE_MAX / sizeof(ImageState)) {
@@ -2461,7 +2672,7 @@ Image image_create(Gpu *g, const ImageDesc *desc) {
 bad_image:
     host_arena_destroy(&s->state_arena);
     if (s->image) vkDestroyImage(g->device, s->image, NULL);
-    if (s->memory) backend_free_memory(g, s->memory);
+    if (s->alloc.memory) oa_suballoc_free(g, &s->alloc);
     { uint32_t gen = s->generation; *s = (ImageSlot){.generation = gen}; }
     return IMAGE_NIL;
 }
@@ -2488,7 +2699,7 @@ static bool destroy_image(Gpu *g, Image img) {
         }
     }
     invalidate_image_caches(g, img.index, img.gen);
-    vkDestroyImage(g->device, s->image, NULL); backend_free_memory(g, s->memory);
+    vkDestroyImage(g->device, s->image, NULL); oa_suballoc_free(g, &s->alloc);
     host_arena_destroy(&s->state_arena);
     uint32_t gen = s->generation + 1u; if (!gen) gen = 1;
     *s = (ImageSlot){.generation = gen};
@@ -6029,12 +6240,15 @@ Image image_from_hardware_buffer(Gpu *g, void *native_hw_buffer, const char *nam
     VkMemoryDedicatedAllocateInfo dedicated = { .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, .pNext = &import, .image = s->image };
     VkMemoryAllocateInfo allocate = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &dedicated,
         .allocationSize = properties.allocationSize, .memoryTypeIndex = memory };
-    if (backend_allocate_memory(g, &allocate, &s->memory) != VK_SUCCESS ||
-        vkBindImageMemory(g->device, s->image, s->memory, 0) != VK_SUCCESS ||
+    if (backend_allocate_memory(g, &allocate, &s->alloc.memory) != VK_SUCCESS ||
+        vkBindImageMemory(g->device, s->image, s->alloc.memory, 0) != VK_SUCCESS ||
         !host_arena_create(&s->state_arena, sizeof(ImageState)) ||
         !(s->states = host_arena_push(&s->state_arena, sizeof(ImageState)))) {
         fail(g, "hardware-buffer memory import failed"); goto bad_import;
     }
+    s->alloc.dedicated = true;
+    s->alloc.size = properties.allocationSize;
+    s->alloc.pool_size = properties.allocationSize;
     s->width = description.width; s->height = description.height; s->depth = s->layers = s->mips = 1;
     s->format = format; s->usage = usage; s->samples = SC_1;
     if (!s->generation) s->generation = 1;
@@ -6059,7 +6273,7 @@ Image image_from_hardware_buffer(Gpu *g, void *native_hw_buffer, const char *nam
 bad_import:
     host_arena_destroy(&s->state_arena);
     if (s->image) vkDestroyImage(g->device, s->image, NULL);
-    if (s->memory) backend_free_memory(g, s->memory);
+    if (s->alloc.memory) oa_suballoc_free(g, &s->alloc);
     { uint32_t generation = s->generation; *s = (ImageSlot){.generation = generation}; }
     return IMAGE_NIL;
 #endif

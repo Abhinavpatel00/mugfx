@@ -82,19 +82,19 @@ int main(void) {
     check(g);
     Buffer host=buffer_host(g,256), device=buffer_device(g,4096);
     assert(HANDLE_VALID(host) && HANDLE_VALID(device)); s=check(g);
-    assert(s.live_allocations>=2 && s.live_bytes>=4352);
+    assert(s.live_allocations>=1 && s.live_bytes>=4352);
     for (uint32_t i=0;i<s.memory_type_count;++i) if (s.types[i].live_allocations)
         assert(s.types[i].property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
     Image image=image_create(g,&(ImageDesc){.width=8,.height=8,.format=FMT_RGBA8_UNORM,.usage=IMG_SAMPLED|IMG_XFER_DST});
     assert(HANDLE_VALID(image)); check(g);
     uint8_t bytes[256]; memset(bytes,42,sizeof bytes);
     UploadTicket ticket=upload_buffer_async(g,RANGE_AT(device,0,sizeof bytes),bytes); assert(HANDLE_VALID(ticket));
-    s=check(g); assert(s.live_allocations>=4);
+    s=check(g); assert(s.live_allocations>=3);
     assert(upload_ticket_wait(g,ticket,UINT64_MAX)==UPLOAD_TICKET_COMPLETE); check(g);
     assert(upload_ticket_release(g,ticket)); check(g);
-    fail_alloc=1; assert(!HANDLE_VALID(buffer_host(g,64))); assert(!fail_alloc); check(g);
+    fail_alloc=1; assert(!HANDLE_VALID(buffer_host(g,16u*1024u*1024u))); assert(!fail_alloc); check(g);
     fail_bind=1; assert(!HANDLE_VALID(buffer_host(g,64))); assert(!fail_bind); check(g);
-    fail_map=1; assert(!HANDLE_VALID(buffer_host(g,64))); assert(!fail_map); check(g);
+    fail_map=1; assert(!HANDLE_VALID(buffer_host(g,16u*1024u*1024u))); assert(!fail_map); check(g);
     image_destroy(g,image); buffer_destroy(g,host); buffer_destroy(g,device); s=check(g);
     assert(!s.live_allocations && !s.live_bytes && s.allocation_failures==1);
     printf("memory tracking: calls=%" PRIu64 ", failures=%" PRIu64 ", peak bytes=%" PRIu64 ", types=%u\n",

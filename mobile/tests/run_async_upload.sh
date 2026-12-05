@@ -18,9 +18,9 @@ for version in native 1.1; do
   python3 - "$src" "$tmp/noncoherent.c" <<'PYTHON'
 import sys
 src = open(sys.argv[1]).read()
-old = 'if (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) { *coherent = true; return i; }'
+old = 'if (uma_coherent != UINT32_MAX) { *coherent = true; return uma_coherent; }\n    if (host_coherent != UINT32_MAX) { *coherent = true; return host_coherent; }'
 assert src.count(old) == 1
-open(sys.argv[2], 'w').write(src.replace(old, 'if (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) { *coherent = false; return i; }'))
+open(sys.argv[2], 'w').write(src.replace(old, 'if (uma_coherent != UINT32_MAX) { *coherent = false; return uma_coherent; }\n    if (host_coherent != UINT32_MAX) { *coherent = false; return host_coherent; }'))
 PYTHON
   $CC -std=c11 -O2 -Wall -Wextra -Werror $INC $check "$tmp/noncoherent.c" tests/async_upload_noncoherent.c \
     -l:libvulkan.so.1 -lm -Wl,--wrap=vkFlushMappedMemoryRanges -o "$tmp/noncoherent"

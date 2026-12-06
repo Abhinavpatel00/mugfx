@@ -111,7 +111,8 @@ typedef struct FgStats {
     uint32_t passes_culled;
     uint32_t passes_reordered;
     uint32_t subpasses_merged;
-    uint32_t barrier_batches;
+    uint32_t waves;           // groups of render passes that run with no barrier between them
+    uint32_t barrier_batches; // one per wave that needs barriers, plus the final transitions
     uint32_t image_barriers;
     uint32_t buffer_barriers;
     uint32_t rar_barriers_skipped;

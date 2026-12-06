@@ -27,6 +27,25 @@ static bool file_nonempty(const char *path) {
     return sz > 0;
 }
 
+/* fg_dump_plan into a string, so tests can look at the blame lines. */
+static const char *plan_text(const Fg *fg) {
+    static char buf[16384];
+    FILE *t = tmpfile();
+    assert(t);
+    fg_dump_plan(fg, t);
+    rewind(t);
+    size_t n = fread(buf, 1, sizeof buf - 1u, t);
+    buf[n] = '\0';
+    fclose(t);
+    return buf;
+}
+
+static void empty_compute(Fg *fg, Pipe pipe, const char *name, FgImageUse a, FgImageUse b) {
+    Pass *p = fg_pass(fg, &(FgPassDesc){ .name = name, .kind = PASS_COMPUTE, .pipe = pipe, .images = { a, b } });
+    assert(p);
+    pass_end(p);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 6);
     Gpu *g = gpu_create(&(GpuDesc){ .enable_validation = true });
@@ -308,6 +327,71 @@ int main(int argc, char **argv) {
         FgStats est = {0};
         assert(fg_execute(fg, &est));
         assert(est.passes_culled == 0 && est.passes_submitted == 1);
+    }
+
+    // 4. Regression: more than MAX_IMAGE_USES barriers before one render pass.
+    //    18 storage images are written, then one render pass samples 16 of them
+    //    and clears a target: 17 barriers on that pass, 35 in the plan. The 17th
+    //    (the colour target's) used to be dropped while the state was updated.
+    {
+        const ImageDesc st_desc = { .width = 16, .height = 16, .format = FMT_RGBA8_UNORM, .usage = IMG_STORAGE | IMG_SAMPLED };
+        const ImageDesc rt_desc = { .width = 16, .height = 16, .format = FMT_RGBA8_UNORM, .usage = IMG_ATTACH | IMG_SAMPLED };
+        for (int f = 0; f < 2; ++f) {
+            fg_begin_desc(fg, &(FgDesc){ .name = "many_barriers", .sched_mode = FG_SCHED_EXPLICIT });
+            FgImage im[18];
+            for (int i = 0; i < 18; ++i) im[i] = fg_transient_image(fg, &st_desc);
+            for (int i = 0; i < 18; ++i)
+                empty_compute(fg, comp_pipe, "many_producer", fg_use_storage_write(im[i], STAGE_COMPUTE), (FgImageUse){0});
+            FgPassDesc c = { .name = "many_consumer", .pipe = gfx_pipe, .has_side_effects = true,
+                             .colors = { fg_attach_clear(fg_transient_image(fg, &rt_desc), 0, 0, 0, 1) } };
+            for (int i = 0; i < 16; ++i) c.images[i] = fg_use_sampled(im[i]);
+            Pass *p = fg_pass(fg, &c);
+            assert(p);
+            pass_end(p);
+            FgStats ms = {0};
+            assert(fg_execute(fg, &ms));
+            assert(ms.image_barriers == 35);
+        }
+    }
+
+    // 5. Regression: array layers are tracked one by one. Writing layer 1 after
+    //    layer 0 is a first use of layer 1 (UNDEFINED -> GENERAL), not a WAW, and
+    //    the two writes need no barrier between them.
+    {
+        fg_begin_desc(fg, &(FgDesc){ .name = "layers", .sched_mode = FG_SCHED_EXPLICIT });
+        FgImage arr = fg_transient_image(fg, &(ImageDesc){
+            .width = 16, .height = 16, .layers = 2, .format = FMT_RGBA8_UNORM, .usage = IMG_STORAGE | IMG_SAMPLED
+        });
+        FgImage sink = fg_import_image(fg, out_img_a, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, false);
+        FgImageUse l0 = fg_use_storage_write(arr, STAGE_COMPUTE); l0.layer = 0; l0.layer_count = 1;
+        FgImageUse l1 = fg_use_storage_write(arr, STAGE_COMPUTE); l1.layer = 1; l1.layer_count = 1;
+        FgImageUse r1 = fg_use_sampled(arr); r1.stages = STAGE_COMPUTE; r1.layer = 1; r1.layer_count = 1;
+        empty_compute(fg, comp_pipe, "write_layer0", l0, (FgImageUse){0});
+        empty_compute(fg, comp_pipe, "write_layer1", l1, (FgImageUse){0});
+        empty_compute(fg, comp_pipe, "read_layer1", r1, fg_use_storage_write(sink, STAGE_COMPUTE));
+        FgStats ls = {0};
+        assert(fg_execute(fg, &ls));
+        assert(!strstr(plan_text(fg), "WAW"));
+        assert(ls.waves == 2 && ls.barrier_batches == 2);
+    }
+
+    // 6. Regression: barriers are batched per wave. A->C and B->D are independent
+    //    chains: 2 waves {A,B} {C,D}, so 2 barrier batches, not 4.
+    {
+        fg_begin_desc(fg, &(FgDesc){ .name = "waves", .sched_mode = FG_SCHED_OPT });
+        const ImageDesc wd = { .width = 16, .height = 16, .format = FMT_RGBA8_UNORM, .usage = IMG_STORAGE | IMG_SAMPLED };
+        FgImage x  = fg_transient_image(fg, &wd), y = fg_transient_image(fg, &wd);
+        FgImage ox = fg_import_image(fg, out_img_a, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, false);
+        FgImage oy = fg_import_image(fg, out_img_b, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, false);
+        empty_compute(fg, comp_pipe, "A_write_x", fg_use_storage_write(x, STAGE_COMPUTE), (FgImageUse){0});
+        empty_compute(fg, comp_pipe, "C_read_x", fg_use_storage_read(x, STAGE_COMPUTE), fg_use_storage_write(ox, STAGE_COMPUTE));
+        empty_compute(fg, comp_pipe, "B_write_y", fg_use_storage_write(y, STAGE_COMPUTE), (FgImageUse){0});
+        empty_compute(fg, comp_pipe, "D_read_y", fg_use_storage_read(y, STAGE_COMPUTE), fg_use_storage_write(oy, STAGE_COMPUTE));
+        FgStats ws = {0};
+        assert(fg_execute(fg, &ws));
+        assert(ws.passes_reordered >= 1);
+        assert(ws.waves == 2 && ws.barrier_batches == 2);
+        assert(ws.transient_aliased_bytes == ws.transient_unaliased_bytes); // x and y share a wave: no aliasing
     }
 
     printf("fg_mobile passed: submitted=%u culled=%u merged=%u heaps=%u rar_skip=%u saved=%lluB->%lluB\n",

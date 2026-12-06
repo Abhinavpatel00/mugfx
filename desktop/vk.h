@@ -970,6 +970,10 @@ typedef struct GpuEvent { uint32_t index, gen; } GpuEvent;
 
 GpuCmd  *gpu_cmd_begin(Gpu *g);
 void     gpu_cmd_barrier(GpuCmd *cmd, const VkDependencyInfo *dep);
+// Any number of compact barriers in one batch (no MAX_IMAGE_USES limit); the
+// frame graph issues one call per wave.
+void     gpu_cmd_barriers(GpuCmd *cmd, const GpuImgBarrier *imgs, uint32_t img_count,
+                          const GpuBufBarrier *bufs, uint32_t buf_count);
 Pass    *gpu_pass_graphics(GpuCmd *cmd, const GpuGraphicsPass *desc);
 Pass    *gpu_pass_compute(GpuCmd *cmd, const GpuComputePass *desc);
 void     pass_end(Pass *p);
@@ -1011,6 +1015,7 @@ void     gpu_cmd_wait_event(GpuCmd *cmd, GpuEvent ev,
 VkImage  gpu_raw_image(const Gpu *g, Image img);
 VkBuffer gpu_raw_buffer(const Gpu *g, Buffer b);
 uint32_t gpu_image_mips(const Gpu *g, Image img);
+uint32_t gpu_image_layers(const Gpu *g, Image img);
 void     gpu_image_sync_state(const Gpu *g, Image img, uint32_t mip, VkImageLayout *layout,
                               VkPipelineStageFlags2 *stages, VkAccessFlags2 *access, bool *written);
 void     gpu_mark_image_layout(Gpu *g, Image img, VkImageLayout layout,

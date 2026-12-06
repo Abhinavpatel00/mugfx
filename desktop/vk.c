@@ -3631,6 +3631,12 @@ uint32_t gpu_image_mips(const Gpu *g, Image img)
     return m ? m : 1u;
 }
 
+uint32_t gpu_image_layers(const Gpu *g, Image img)
+{
+    uint32_t l = image_slot(g, img)->layers;
+    return l ? l : 1u;
+}
+
 void gpu_image_sync_state(const Gpu *g, Image img, uint32_t mip, VkImageLayout *layout,
                           VkPipelineStageFlags2 *stages, VkAccessFlags2 *access, bool *written)
 {
@@ -3942,6 +3948,22 @@ static void emit_explicit_barriers(GpuCmd *cmd, GpuEvent ev, bool is_signal, boo
             .pImageMemoryBarriers     = vk_imgs[bucket],
         };
         gpu_cmd_barrier(cmd, &dep);
+    }
+}
+
+void gpu_cmd_barriers(GpuCmd *cmd, const GpuImgBarrier *imgs, uint32_t img_count,
+                      const GpuBufBarrier *bufs, uint32_t buf_count)
+{
+    MU_ASSERT(cmd && cmd->open && !cmd->g->pass.open);
+    /* emit_explicit_barriers works on fixed arrays; feed it in chunks. Chunks
+       are recorded back to back with no work between them, so the GPU waits once. */
+    while (img_count || buf_count)
+    {
+        uint32_t ni = MU_MIN(img_count, (uint32_t)MAX_IMAGE_USES);
+        uint32_t nb = MU_MIN(buf_count, (uint32_t)MAX_BUFFER_USES);
+        emit_explicit_barriers(cmd, (GpuEvent){0}, false, false, imgs, ni, bufs, nb);
+        imgs += ni; img_count -= ni;
+        bufs += nb; buf_count -= nb;
     }
 }
 

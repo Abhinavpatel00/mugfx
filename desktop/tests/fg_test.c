@@ -18,6 +18,28 @@ PUSH(FgTestPush,
 );
 _Static_assert(sizeof(FgTestPush) < MAX_PUSH_CONSTANTS, "PUSH macro no longer pads to 256 bytes");
 
+/* fg_dump_plan into a string, so tests can look at the blame lines. */
+static const char *plan_text(const FrameGraph *fg) {
+    static char buf[16384];
+    FILE *t = tmpfile();
+    assert(t);
+    fg_dump_plan(fg, t);
+    rewind(t);
+    size_t n = fread(buf, 1, sizeof buf - 1u, t);
+    buf[n] = '\0';
+    fclose(t);
+    return buf;
+}
+
+static void storage_pass(FrameGraph *fg, Pipe pipe, const char *name, FgImageUse a, FgImageUse b, FgImage target, bool run) {
+    Pass *p = fg_pass(fg, &(FgPassDesc){ .name = name, .kind = PASS_COMPUTE, .pipe = pipe, .images = { a, b } });
+    if (run) {
+        FgTestPush pc = { .storage_id = fg_storage_id(fg, target) };
+        dispatch(p, BYTE_SPAN(pc), 8, 8, 1);
+    }
+    pass_end(p);
+}
+
 int main(void) {
     enum { W = 64, H = 64 };
     Gpu *g = gpu_create(&(GpuDesc){
@@ -212,6 +234,80 @@ int main(void) {
     assert(stats.passes_submitted == 2 && stats.passes_culled == 0);
 
     fg_dump_plan(fg, stdout);
+    assert(gpu_error(g)[0] == '\0');
+
+    /* 4. Regression: more than MAX_IMAGE_USES barriers before one pass. 18 storage
+          images are written, then one graphics pass samples 16 of them and clears
+          4 transient targets: 16 + 4 barriers on that pass, 38 in the plan.
+          These used to be dropped past 16 while the state was still updated. */
+    {
+        const ImageDesc st_desc = { .name = "fg_many", .width = W, .height = H, .format = FMT_RGBA8_UNORM,
+                                    .usage = IMG_STORAGE | IMG_SAMPLED };
+        const ImageDesc rt_desc = { .name = "fg_many_rt", .width = W, .height = H, .format = FMT_RGBA8_UNORM,
+                                    .usage = IMG_ATTACH | IMG_SAMPLED };
+        for (int f = 0; f < 2; ++f) {
+            fg_begin_desc(fg, &(FgDesc){ .name = "many_barriers", .sched_mode = FG_SCHED_EXPLICIT });
+            FgImage im[18];
+            for (int i = 0; i < 18; ++i) im[i] = fg_transient_image(fg, &st_desc);
+            for (int i = 0; i < 18; ++i)
+                storage_pass(fg, comp_pipe, "many_producer", fg_use_storage_write(im[i], STAGE_COMPUTE), (FgImageUse){0}, im[i], true);
+            FgPassDesc c = { .name = "many_consumer", .pipe = gfx_pipe, .has_side_effects = true };
+            for (int i = 0; i < 16; ++i) c.images[i] = fg_use_sampled(im[i]);
+            for (int i = 0; i < 4; ++i) c.colors[i] = fg_attach_clear(fg_transient_image(fg, &rt_desc), 0, 0, 0, 1);
+            p = fg_pass(fg, &c);
+            FgTestPush pm = { .texture_id = fg_sampled_id(fg, im[15]), .sampler_id = samp_id };
+            draw(p, BYTE_SPAN(pm), 3, 1);
+            pass_end(p);
+            assert(fg_execute(fg, &stats));
+            assert(stats.image_barriers == 38);
+        }
+    }
+
+    /* 5. Regression: array layers are tracked one by one. Writing layer 1 after
+          layer 0 is a first use of layer 1 (UNDEFINED -> GENERAL), not a WAW on
+          layer 0, and the two writes need no barrier between them. */
+    {
+        const ImageDesc arr_desc = { .name = "fg_layers", .width = W, .height = H, .layers = 2,
+                                     .format = FMT_RGBA8_UNORM, .usage = IMG_STORAGE | IMG_SAMPLED };
+        fg_begin_desc(fg, &(FgDesc){ .name = "layers", .sched_mode = FG_SCHED_EXPLICIT });
+        FgImage arr  = fg_transient_image(fg, &arr_desc);
+        FgImage sink = fg_import_image(fg, pat, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, false);
+        FgImageUse l0 = fg_use_storage_write(arr, STAGE_COMPUTE); l0.layer = 0; l0.layer_count = 1;
+        FgImageUse l1 = fg_use_storage_write(arr, STAGE_COMPUTE); l1.layer = 1; l1.layer_count = 1;
+        FgImageUse r1 = fg_use_sampled(arr); r1.stages = STAGE_COMPUTE; r1.layer = 1; r1.layer_count = 1;
+        storage_pass(fg, comp_pipe, "write_layer0", l0, (FgImageUse){0}, arr, false);
+        storage_pass(fg, comp_pipe, "write_layer1", l1, (FgImageUse){0}, arr, false);
+        storage_pass(fg, comp_pipe, "read_layer1", r1, fg_use_storage_write(sink, STAGE_COMPUTE), sink, true);
+        assert(fg_execute(fg, &stats));
+        const char *plan = plan_text(fg);
+        assert(!strstr(plan, "WAW"));
+        assert(stats.waves == 2 && stats.barrier_batches == 2);
+    }
+
+    /* 6. Regression: FG_SCHED_OPT batches barriers per wave. A->C and B->D are
+          independent chains: 2 waves {A,B} {C,D}, so 2 barrier batches, not 4. */
+    {
+        const ImageDesc st_desc = { .name = "fg_wave", .width = W, .height = H, .format = FMT_RGBA8_UNORM,
+                                    .usage = IMG_STORAGE | IMG_SAMPLED };
+        Image ox_img = image_create(g, &st_desc), oy_img = image_create(g, &st_desc);
+        fg_begin_desc(fg, &(FgDesc){ .name = "waves", .sched_mode = FG_SCHED_OPT });
+        FgImage x  = fg_transient_image(fg, &st_desc), y = fg_transient_image(fg, &st_desc);
+        FgImage ox = fg_import_image(fg, ox_img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, false);
+        FgImage oy = fg_import_image(fg, oy_img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, false);
+        storage_pass(fg, comp_pipe, "A_write_x", fg_use_storage_write(x, STAGE_COMPUTE), (FgImageUse){0}, x, true);
+        storage_pass(fg, comp_pipe, "C_read_x", fg_use_storage_read(x, STAGE_COMPUTE), fg_use_storage_write(ox, STAGE_COMPUTE), ox, true);
+        storage_pass(fg, comp_pipe, "B_write_y", fg_use_storage_write(y, STAGE_COMPUTE), (FgImageUse){0}, y, true);
+        storage_pass(fg, comp_pipe, "D_read_y", fg_use_storage_read(y, STAGE_COMPUTE), fg_use_storage_write(oy, STAGE_COMPUTE), oy, true);
+        assert(fg_execute(fg, &stats));
+        assert(stats.passes_reordered >= 1);
+        assert(stats.waves == 2);
+        assert(stats.barrier_batches == 2);
+        /* x and y live in the same wave, so they must not share memory */
+        assert(stats.transient_aliased_bytes == stats.transient_unaliased_bytes);
+        gpu_wait_idle(g);
+        image_destroy(g, ox_img);
+        image_destroy(g, oy_img);
+    }
     assert(gpu_error(g)[0] == '\0');
 
     fg_destroy(fg);

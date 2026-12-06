@@ -605,8 +605,11 @@ int main(void)
         stats   = gpu_stats(g);
         /* 15 draws in 12 runs: a run ends where the pipeline, the state, the viewport or the scissor changes */
         errors += stats->pass_count != 7 || stats->dispatches != 1 || stats->draws != 15 || stats->state_runs != 12;
-        /* "depth view" follows a pass that only read the depth image, so its one barrier is for its own target */
-        errors += stats->passes[3].barriers != 1;
+        /* "depth read", "depth view", "scene" and "clip" touch nothing another of them writes, so they are one
+         * wave: its barriers go out in one call before "depth read" and the other three get none. "depth view"
+         * only reads the depth image "depth read" read, so it adds no barrier for it (read group). */
+        errors += stats->passes[2].barriers != 1 || stats->passes[3].barriers != 0 || stats->passes[4].barriers != 0 || stats->passes[5].barriers != 0;
+        errors += fg_plan_stats(fg)->waves != 3 || fg_plan_stats(fg)->rar_barriers_skipped < 1;
         errors += (stats->gpu_ms > 0.0) != (frame != 1);
         /* a note is in the row of its pass ("pattern" is the first, "blit" the last), and a pass without one has zeros */
         errors += stats->passes[0].note.workgroup[1] != 8 || stats->passes[0].note.tile_size != 8 || stats->passes[6].note.samples != 1;

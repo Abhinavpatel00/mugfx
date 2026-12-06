@@ -8,6 +8,9 @@
 #define FG_MAX_SUB_VIEWS  8u
 #define FG_MAX_BLAMES     256u
 #define FG_MAX_HEAPS      8u
+/* Array layers tracked one by one. An image with more layers keeps one shared
+   state, and every barrier on it covers all of its layers. */
+#define FG_MAX_LAYERS     8u
 
 typedef struct FgSubState {
     VkImageLayout         layout;
@@ -32,7 +35,7 @@ typedef struct FgPhysImage {
     uint32_t   heap_idx;
     uint64_t   heap_offset;
     uint64_t   heap_size;
-    FgSubState subs[FG_MAX_MIPS];
+    FgSubState subs[FG_MAX_MIPS][FG_MAX_LAYERS];
 } FgPhysImage;
 
 typedef struct FgImageSlot {
@@ -46,6 +49,7 @@ typedef struct FgImageSlot {
     VkImageLayout final_layout;
     uint32_t      first_live_order;
     uint32_t      last_live_order;
+    uint32_t      first_wave, last_wave; /* lifetime in waves: what aliasing packs */
     uint32_t      last_reader_mip[FG_MAX_MIPS];
     uint32_t      last_writer_mip[FG_MAX_MIPS];
     uint32_t      transient_ordinal;
@@ -67,6 +71,7 @@ typedef struct FgPassNode {
     uint32_t   cmd_offset;
     uint32_t   cmd_count;
     bool       live;
+    uint32_t   wave; /* set by fg_compile */
 } FgPassNode;
 
 typedef struct FgBlame {
@@ -97,10 +102,14 @@ typedef struct FgCompiledAttach {
 
 typedef struct FgCompiledPass {
     uint32_t          orig_pass_idx;
-    FgCompiledImgBar  img_bars[MAX_IMAGE_USES];
-    uint32_t          img_bar_count;
-    FgCompiledBufBar  buf_bars[MAX_BUFFER_USES];
-    uint32_t          buf_bar_count;
+    uint32_t          wave;
+    /* This pass's barriers: ranges in Fg.ibars / Fg.bbars, unlimited in number. */
+    uint32_t          img_bar_first, img_bar_count;
+    uint32_t          buf_bar_first, buf_bar_count;
+    /* First pass of a wave: the whole wave's barriers start at this pass's
+       ranges and are issued as one batch before it. 0 on the other passes. */
+    bool              wave_begin;
+    uint32_t          wave_img_count, wave_buf_count;
     FgCompiledAttach  colors[MAX_COLOR_ATTACHMENTS];
     uint32_t          color_count;
     FgCompiledAttach  depth;
@@ -165,6 +174,15 @@ struct Fg {
     uint32_t           cpass_cap;
     FgCompiledImgBar  *final_bars;
     uint32_t           final_bar_count, final_bar_cap;
+    FgCompiledImgBar  *ibars;
+    uint32_t           ibar_count, ibar_cap;
+    FgCompiledBufBar  *bbars;
+    uint32_t           bbar_count, bbar_cap;
+    uint32_t           wave_count;
+    /* Sized at compile time so fg_execute never allocates. */
+    GpuImgBarrier     *scratch_img;
+    GpuBufBarrier     *scratch_buf;
+    uint32_t           scratch_img_cap, scratch_buf_cap;
 
     FgHeapRec          heaps[FG_MAX_HEAPS];
     uint32_t           heap_count;
@@ -195,6 +213,29 @@ static uint32_t clamped_mips(uint32_t m) {
 
 static uint32_t slot_mips(const FgImageSlot *s) {
     return clamped_mips(s->phys.mips ? s->phys.mips : s->resolved_desc.mips);
+}
+
+/* Tracked layers: one entry per layer, or one shared entry past FG_MAX_LAYERS. */
+static bool slot_layers_shared(const FgImageSlot *s) {
+    return s->phys.layers > FG_MAX_LAYERS;
+}
+
+static uint32_t slot_layers(const FgImageSlot *s) {
+    return slot_layers_shared(s) ? 1u : MU_MAX(s->phys.layers, 1u);
+}
+
+/* Tracked layer span [begin, end) of a use at `layer`, `count` layers (0 = the rest). */
+static void layer_span(const FgImageSlot *s, uint32_t layer, uint32_t count, uint32_t *out_begin, uint32_t *out_end) {
+    if (slot_layers_shared(s)) { *out_begin = 0; *out_end = 1; return; }
+    uint32_t n = slot_layers(s);
+    MU_ASSERT(layer < n);
+    *out_begin = layer;
+    *out_end   = count ? MU_MIN(layer + count, n) : n;
+}
+
+static void note_wave(FgImageSlot *s, uint32_t w) {
+    if (w < s->first_wave) s->first_wave = w;
+    if (w > s->last_wave)  s->last_wave = w;
 }
 
 static void mip_span(uint32_t total_mips, uint32_t base, uint32_t count, uint32_t *out_begin, uint32_t *out_end) {
@@ -403,6 +444,10 @@ void fg_destroy(Fg *fg) {
     free(fg->exec_order);
     free(fg->cpasses);
     free(fg->final_bars);
+    free(fg->ibars);
+    free(fg->bbars);
+    free(fg->scratch_img);
+    free(fg->scratch_buf);
     free(fg->owned_transients);
     free(fg);
 }
@@ -445,6 +490,7 @@ FgImage fg_import(Fg *fg, Image img, VkImageLayout initial_layout,
     }
     uint32_t idx = fg->image_count++;
     uint32_t mips = clamped_mips(gpu_image_mips(fg->gpu, img));
+    uint32_t layers = gpu_image_layers(fg->gpu, img);
     FgImageSlot *s = &fg->images[idx];
     *s = (FgImageSlot){
         .imported         = true,
@@ -453,7 +499,8 @@ FgImage fg_import(Fg *fg, Image img, VkImageLayout initial_layout,
         .initial_layout   = initial_layout,
         .final_layout     = final_layout,
         .first_live_order = UINT32_MAX,
-        .phys             = { .handle = img, .mips = mips, .layers = 1u, .is_depth = is_depth, .heap_idx = UINT32_MAX }
+        .first_wave       = UINT32_MAX,
+        .phys             = { .handle = img, .mips = mips, .layers = layers, .is_depth = is_depth, .heap_idx = UINT32_MAX }
     };
     for (uint32_t m = 0; m < FG_MAX_MIPS; ++m) {
         s->last_reader_mip[m] = UINT32_MAX;
@@ -466,11 +513,12 @@ FgImage fg_import(Fg *fg, Image img, VkImageLayout initial_layout,
             gpu_image_sync_state(fg->gpu, img, m, &sy_l, &sy_s, &sy_a, &sy_w);
             if (!sy_s) sy_s = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
         }
-        s->phys.subs[m] = (FgSubState){
-            .layout = (initial_layout == VK_IMAGE_LAYOUT_UNDEFINED) ? VK_IMAGE_LAYOUT_UNDEFINED : sy_l,
-            .stage = sy_s, .access = sy_a, .write = sy_w,
-            .last_writer = UINT32_MAX, .last_reader = UINT32_MAX
-        };
+        for (uint32_t l = 0; l < FG_MAX_LAYERS; ++l)
+            s->phys.subs[m][l] = (FgSubState){
+                .layout = (initial_layout == VK_IMAGE_LAYOUT_UNDEFINED) ? VK_IMAGE_LAYOUT_UNDEFINED : sy_l,
+                .stage = sy_s, .access = sy_a, .write = sy_w,
+                .last_writer = UINT32_MAX, .last_reader = UINT32_MAX
+            };
     }
     return (FgImage){ idx + 1u };
 }
@@ -496,17 +544,19 @@ FgImage fg_transient(Fg *fg, const ImageDesc *desc) {
         .desc              = *desc,
         .resolved_desc     = ndesc,
         .first_live_order  = UINT32_MAX,
+        .first_wave        = UINT32_MAX,
         .transient_ordinal = ti,
-        .phys              = { .mips = clamped_mips(ndesc.mips), .layers = ndesc.layers, .is_depth = is_depth, .heap_idx = UINT32_MAX }
+        .phys              = { .mips = clamped_mips(ndesc.mips), .layers = MU_MAX(ndesc.layers, 1u), .is_depth = is_depth, .heap_idx = UINT32_MAX }
     };
     s->desc.name = NULL;
     for (uint32_t m = 0; m < FG_MAX_MIPS; ++m) {
         s->last_reader_mip[m] = UINT32_MAX;
         s->last_writer_mip[m] = UINT32_MAX;
-        s->phys.subs[m] = (FgSubState){
-            .layout = VK_IMAGE_LAYOUT_UNDEFINED, .stage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
-            .last_writer = UINT32_MAX, .last_reader = UINT32_MAX
-        };
+        for (uint32_t l = 0; l < FG_MAX_LAYERS; ++l)
+            s->phys.subs[m][l] = (FgSubState){
+                .layout = VK_IMAGE_LAYOUT_UNDEFINED, .stage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+                .last_writer = UINT32_MAX, .last_reader = UINT32_MAX
+            };
     }
 
     if (ti < fg->cached_bank_count[fg->bank]) {
@@ -770,6 +820,41 @@ static void record_blame(Fg *fg, uint32_t ei, const char *pass_name, const char 
     snprintf(bl->resource, sizeof bl->resource, "%s", res_name ? res_name : "image");
 }
 
+typedef struct FgBarDecision {
+    bool                  need;
+    VkImageLayout         old_layout;
+    VkPipelineStageFlags2 src_stage;
+    VkAccessFlags2        src_access, dst_access;
+    const char           *hazard;
+} FgBarDecision;
+
+static FgBarDecision decide_img_barrier(const FgSubState *st, bool imported, VkImageLayout dst_layout,
+                                        VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access,
+                                        bool is_write, bool discard_old) {
+    FgBarDecision d = { .old_layout = discard_old ? VK_IMAGE_LAYOUT_UNDEFINED : st->layout, .src_stage = st->stage };
+    bool stage_missing = !is_write && ((st->stage & dst_stage) != dst_stage || (st->access & dst_access) != dst_access);
+    d.need = d.old_layout != dst_layout || st->write || stage_missing || (is_write && st->last_reader != UINT32_MAX);
+    if (!d.need) return d;
+    bool need_mem = st->write || (d.old_layout != dst_layout) || stage_missing;
+    d.src_access = need_mem && st->write ? st->access : 0;
+    d.dst_access = need_mem ? dst_access : 0;
+    d.hazard = (d.old_layout == VK_IMAGE_LAYOUT_UNDEFINED && st->stage != VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT && !imported) ? "ALIAS"
+             : st->write ? (is_write ? "WAW" : "RAW")
+             : (is_write && st->last_reader != UINT32_MAX) ? "WAR"
+             : "LAYOUT";
+    return d;
+}
+
+static FgCompiledImgBar *push_img_bar(Fg *fg, FgCompiledPass *cp) {
+    if (fg->ibar_count == fg->ibar_cap) {
+        fg->ibar_cap = fg->ibar_cap ? fg->ibar_cap * 2u : 64u;
+        fg->ibars = realloc(fg->ibars, fg->ibar_cap * sizeof *fg->ibars);
+        MU_ASSERT(fg->ibars);
+    }
+    ++cp->img_bar_count;
+    return &fg->ibars[fg->ibar_count++];
+}
+
 static void append_img_barrier(Fg *fg, FgCompiledPass *cp,
                                uint32_t fg_img_idx, FgImageSlot *slot,
                                uint32_t mip_begin, uint32_t mip_end,
@@ -779,61 +864,77 @@ static void append_img_barrier(Fg *fg, FgCompiledPass *cp,
                                bool discard_old, bool by_region, uint32_t order_idx,
                                const char *pass_name, FgStats *stats) {
     FgPhysImage *phys = &slot->phys;
-    uint32_t first_barrier = cp->img_bar_count;
+    bool shared = slot_layers_shared(slot);
+    /* With one shared state for all layers, only a use of every layer may drop the old contents. */
+    if (shared && !(layer_base == 0 && (layer_count == 0 || layer_count >= phys->layers)))
+        discard_old = false;
+    uint32_t lb, le;
+    layer_span(slot, layer_base, layer_count, &lb, &le);
+    uint32_t first_barrier = fg->ibar_count;
+
     for (uint32_t m = mip_begin; m < mip_end; ++m) {
-        FgSubState *st = &phys->subs[m];
-        VkImageLayout old_l = discard_old ? VK_IMAGE_LAYOUT_UNDEFINED : st->layout;
-        bool stage_missing  = !is_write && ((st->stage & dst_stage) != dst_stage || (st->access & dst_access) != dst_access);
-        if (old_l != dst_layout || st->write || stage_missing || (is_write && st->last_reader != UINT32_MAX)) {
-            bool need_mem = st->write || (old_l != dst_layout) || stage_missing;
-            VkAccessFlags2 src_a = need_mem && st->write ? st->access : 0;
-            VkAccessFlags2 dst_a = need_mem ? dst_access : 0;
-            const char *hazard = (old_l == VK_IMAGE_LAYOUT_UNDEFINED && st->stage != VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT && !slot->imported) ? "ALIAS"
-                               : st->write ? (is_write ? "WAW" : "RAW")
-                               : (is_write && st->last_reader != UINT32_MAX) ? "WAR"
-                               : "LAYOUT";
-            if (cp->img_bar_count > first_barrier) {
-                GpuImgBarrier *prev = &cp->img_bars[cp->img_bar_count - 1u].bar;
-                if (cp->img_bars[cp->img_bar_count - 1u].fg_image_idx == fg_img_idx &&
-                    prev->mip + prev->mip_count == m &&
-                    prev->old_layout == old_l && prev->src_stage == st->stage &&
-                    prev->src_access == src_a && prev->dst_access == dst_a &&
-                    prev->by_region == by_region) {
-                    ++prev->mip_count;
-                    goto update_sub;
+        for (uint32_t l = lb; l < le;) {
+            FgBarDecision d = decide_img_barrier(&phys->subs[m][l], slot->imported, dst_layout, dst_stage,
+                                                 dst_access, is_write, discard_old);
+            uint32_t r = l + 1u;
+            /* A run of layers that need the same barrier becomes one barrier. */
+            while (r < le) {
+                FgBarDecision n = decide_img_barrier(&phys->subs[m][r], slot->imported, dst_layout, dst_stage,
+                                                     dst_access, is_write, discard_old);
+                if (n.need != d.need || (d.need && (n.old_layout != d.old_layout || n.src_stage != d.src_stage ||
+                                                    n.src_access != d.src_access || n.dst_access != d.dst_access)))
+                    break;
+                ++r;
+            }
+            uint32_t bar_layer = shared ? 0u : l, bar_layers = shared ? 0u : r - l; /* 0 = all layers */
+            if (d.need) {
+                bool merged = false;
+                if (fg->ibar_count > first_barrier) {
+                    FgCompiledImgBar *pb = &fg->ibars[fg->ibar_count - 1u];
+                    GpuImgBarrier *prev = &pb->bar;
+                    if (pb->fg_image_idx == fg_img_idx && prev->mip + prev->mip_count == m &&
+                        prev->layer == bar_layer && prev->layer_count == bar_layers &&
+                        prev->old_layout == d.old_layout && prev->src_stage == d.src_stage &&
+                        prev->src_access == d.src_access && prev->dst_access == d.dst_access &&
+                        prev->by_region == by_region) {
+                        ++prev->mip_count;
+                        merged = true;
+                    }
+                }
+                if (!merged) {
+                    *push_img_bar(fg, cp) = (FgCompiledImgBar){
+                        .fg_image_idx = fg_img_idx,
+                        .bar = {
+                            .image       = slot->handle,
+                            .old_layout  = d.old_layout,
+                            .new_layout  = dst_layout,
+                            .src_stage   = d.src_stage,
+                            .dst_stage   = dst_stage,
+                            .src_access  = d.src_access,
+                            .dst_access  = d.dst_access,
+                            .mip         = m,
+                            .mip_count   = 1u,
+                            .layer       = bar_layer,
+                            .layer_count = bar_layers,
+                            .by_region   = by_region
+                        }
+                    };
+                    record_blame(fg, order_idx, pass_name, slot->imported ? "imported" : "transient",
+                                 d.old_layout, dst_layout, d.src_stage, dst_stage, d.hazard, by_region);
                 }
             }
-            if (cp->img_bar_count < MAX_IMAGE_USES) {
-                cp->img_bars[cp->img_bar_count++] = (FgCompiledImgBar){
-                    .fg_image_idx = fg_img_idx,
-                    .bar = {
-                        .image       = slot->handle,
-                        .old_layout  = old_l,
-                        .new_layout  = dst_layout,
-                        .src_stage   = st->stage,
-                        .dst_stage   = dst_stage,
-                        .src_access  = src_a,
-                        .dst_access  = dst_a,
-                        .mip         = m,
-                        .mip_count   = 1u,
-                        .layer       = layer_base,
-                        .layer_count = layer_count,
-                        .by_region   = by_region
-                    }
-                };
-                record_blame(fg, order_idx, pass_name, slot->imported ? "imported" : "transient",
-                             old_l, dst_layout, st->stage, dst_stage, hazard, by_region);
+            if (!d.need && !is_write && phys->subs[m][l].last_reader != UINT32_MAX) ++stats->rar_barriers_skipped;
+            for (uint32_t k = l; k < r; ++k) {
+                FgSubState *st = &phys->subs[m][k];
+                st->layout = dst_layout;
+                st->stage  = is_write ? dst_stage : (st->stage | dst_stage);
+                st->access = is_write ? dst_access : (st->access | dst_access);
+                st->write  = is_write;
+                if (is_write) { st->last_writer = order_idx; st->last_reader = UINT32_MAX; }
+                else st->last_reader = order_idx;
             }
-        } else if (!is_write && st->last_reader != UINT32_MAX) {
-            ++stats->rar_barriers_skipped;
+            l = r;
         }
-    update_sub:
-        st->layout = dst_layout;
-        st->stage  = is_write ? dst_stage : (st->stage | dst_stage);
-        st->access = is_write ? dst_access : (st->access | dst_access);
-        st->write  = is_write;
-        if (is_write) { st->last_writer = order_idx; st->last_reader = UINT32_MAX; }
-        else st->last_reader = order_idx;
     }
 }
 
@@ -867,6 +968,94 @@ static void read_group_union(const Fg *fg, uint32_t exec_idx, uint32_t img_idx, 
             *io_access |= na;
         }
     }
+}
+
+static bool buffer_access_writes(FgAccess a) {
+    return a == FG_WRITE_STORAGE || a == FG_RW_STORAGE || a == FG_WRITE_XFER;
+}
+
+/* Read group for buffers: the first reader after a write waits once for every
+   reader up to the next write, so later readers (often in the same wave) need nothing. */
+static void buffer_read_group_union(const Fg *fg, uint32_t exec_idx, uint32_t buf_idx,
+                                    VkPipelineStageFlags2 *io_stage, VkAccessFlags2 *io_access) {
+    for (uint32_t k = exec_idx + 1u; k < fg->exec_count; ++k) {
+        const FgPassDesc *np = &fg->passes[fg->exec_order[k]].desc;
+        for (uint32_t u = 0; u < np->buffer_count; ++u) {
+            if (np->buffers[u].buffer.index != buf_idx) continue;
+            if (buffer_access_writes(np->buffers[u].access)) return;
+            VkPipelineStageFlags2 ns; VkAccessFlags2 na; bool nw;
+            map_buffer_access(np->buffers[u].access, np->buffers[u].stages, np->kind, &ns, &na, &nw);
+            *io_stage  |= ns;
+            *io_access |= na;
+        }
+    }
+}
+
+/* One image use of a pass, in tracked units: mips [mb, me), tracked layers [lb, le). */
+typedef struct FgUseSpan {
+    uint32_t      img;
+    uint32_t      mb, me, lb, le;
+    VkImageLayout layout;
+    bool          write;
+} FgUseSpan;
+
+#define FG_MAX_USE_SPANS (MAX_COLOR_ATTACHMENTS * 2u + 1u + MAX_IMAGE_USES)
+
+static uint32_t collect_use_spans(const Fg *fg, const FgPassDesc *d, FgUseSpan *out) {
+    uint32_t n = 0;
+    for (uint32_t c = 0; c < d->color_count; ++c) {
+        uint32_t ids[2] = { d->colors[c].image.index, d->colors[c].resolve.index };
+        for (uint32_t k = 0; k < 2; ++k) {
+            if (!ids[k]) continue;
+            const FgImageSlot *s = &fg->images[ids[k] - 1u];
+            uint32_t lb, le;
+            layer_span(s, k ? 0u : d->colors[c].layer, 1u, &lb, &le);
+            out[n++] = (FgUseSpan){ ids[k], d->colors[c].mip, d->colors[c].mip + 1u, lb, le,
+                                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, true };
+        }
+    }
+    if (d->has_depth && d->depth.image.index) {
+        const FgImageSlot *s = &fg->images[d->depth.image.index - 1u];
+        uint32_t lb, le;
+        layer_span(s, d->depth.layer, 1u, &lb, &le);
+        out[n++] = (FgUseSpan){ d->depth.image.index, d->depth.mip, d->depth.mip + 1u, lb, le,
+                                d->depth.read_only ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                                                   : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                                !d->depth.read_only };
+    }
+    for (uint32_t u = 0; u < d->image_count; ++u) {
+        uint32_t idx = d->images[u].image.index;
+        if (!idx || idx > fg->image_count) continue;
+        const FgImageSlot *s = &fg->images[idx - 1u];
+        VkImageLayout nl; VkPipelineStageFlags2 ns; VkAccessFlags2 na; bool nw;
+        map_image_access(d->images[u].access, d->images[u].stages, d->kind, s->is_depth, &nl, &ns, &na, &nw);
+        FgUseSpan sp = { .img = idx, .layout = nl, .write = nw };
+        mip_span(slot_mips(s), d->images[u].mip, d->images[u].mip_count, &sp.mb, &sp.me);
+        layer_span(s, d->images[u].layer, d->images[u].layer_count, &sp.lb, &sp.le);
+        out[n++] = sp;
+    }
+    return n;
+}
+
+/* Two passes may share a wave (no barrier between them) only if nothing they
+   touch in common is written by either or needed in two different layouts.
+   Waves never reorder passes; they only move declared barriers earlier. */
+static bool passes_conflict(const Fg *fg, const FgPassDesc *a, const FgPassDesc *b) {
+    FgUseSpan ua[FG_MAX_USE_SPANS], ub[FG_MAX_USE_SPANS];
+    uint32_t na = collect_use_spans(fg, a, ua), nb = collect_use_spans(fg, b, ub);
+    for (uint32_t i = 0; i < na; ++i)
+        for (uint32_t j = 0; j < nb; ++j) {
+            if (ua[i].img != ub[j].img) continue;
+            if (ua[i].me <= ub[j].mb || ub[j].me <= ua[i].mb) continue;
+            if (ua[i].le <= ub[j].lb || ub[j].le <= ua[i].lb) continue;
+            if (ua[i].write || ub[j].write || ua[i].layout != ub[j].layout) return true;
+        }
+    for (uint32_t i = 0; i < a->buffer_count; ++i)
+        for (uint32_t j = 0; j < b->buffer_count; ++j)
+            if (a->buffers[i].buffer.index == b->buffers[j].buffer.index &&
+                (buffer_access_writes(a->buffers[i].access) || buffer_access_writes(b->buffers[j].access)))
+                return true;
+    return false;
 }
 
 static uint64_t compute_plan_hash(const Fg *fg) {
@@ -960,8 +1149,8 @@ static bool pack_aliased_transients(Fg *fg, FgStats *stats) {
         unaliased += hi.size;
         reqs[rcount++] = (TransientReq){
             .slot_idx    = i,
-            .first_order = s->first_live_order,
-            .last_order  = s->last_live_order,
+            .first_order = s->first_wave,
+            .last_order  = s->last_wave,
             .req         = hi
         };
     }
@@ -1110,7 +1299,7 @@ static void sync_transient_descriptors(Fg *fg) {
 }
 
 /* On heap alias reuse, seed new image's initial state from overlapping prior block's last stage/access */
-static void apply_heap_alias_hazards(const Fg *fg, FgImageSlot *s, uint32_t first_ei) {
+static void apply_heap_alias_hazards(const Fg *fg, FgImageSlot *s, uint32_t first_wave) {
     if (s->imported || s->phys.heap_idx == UINT32_MAX) return;
     const FgHeapRec *hr = &fg->heaps[s->phys.heap_idx];
     uint64_t off = s->phys.heap_offset, end = off + s->phys.heap_size;
@@ -1120,26 +1309,28 @@ static void apply_heap_alias_hazards(const Fg *fg, FgImageSlot *s, uint32_t firs
 
     for (uint32_t k = 0; k < hr->block_count; ++k) {
         const FgAliasBlock *bk = &hr->blocks[k];
-        if (bk->last_order >= first_ei) continue;
+        if (bk->last_order >= first_wave) continue; /* lifetimes are in waves */
         if (end <= bk->offset || bk->offset + bk->size <= off) continue;
         const FgImageSlot *prev = &fg->images[bk->slot_idx];
-        uint32_t pm = slot_mips(prev);
-        for (uint32_t m = 0; m < pm; ++m) {
-            max_stage |= prev->phys.subs[m].stage;
-            if (prev->phys.subs[m].write) {
-                any_write = true;
-                max_acc |= prev->phys.subs[m].access;
+        uint32_t pm = slot_mips(prev), pl = slot_layers(prev);
+        for (uint32_t m = 0; m < pm; ++m)
+            for (uint32_t l = 0; l < pl; ++l) {
+                max_stage |= prev->phys.subs[m][l].stage;
+                if (prev->phys.subs[m][l].write) {
+                    any_write = true;
+                    max_acc |= prev->phys.subs[m][l].access;
+                }
             }
-        }
     }
     if (max_stage != VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT) {
-        uint32_t mips = slot_mips(s);
-        for (uint32_t m = 0; m < mips; ++m) {
-            s->phys.subs[m].layout = VK_IMAGE_LAYOUT_UNDEFINED;
-            s->phys.subs[m].stage  = max_stage;
-            s->phys.subs[m].access = max_acc;
-            s->phys.subs[m].write  = any_write;
-        }
+        uint32_t mips = slot_mips(s), layers = slot_layers(s);
+        for (uint32_t m = 0; m < mips; ++m)
+            for (uint32_t l = 0; l < layers; ++l) {
+                s->phys.subs[m][l].layout = VK_IMAGE_LAYOUT_UNDEFINED;
+                s->phys.subs[m][l].stage  = max_stage;
+                s->phys.subs[m][l].access = max_acc;
+                s->phys.subs[m][l].write  = any_write;
+            }
     }
 }
 
@@ -1164,7 +1355,7 @@ bool fg_compile(Fg *fg) {
             FgImageSlot *s = &fg->images[i];
             if (s->imported) {
                 if (i < MU_ARRAY_COUNT(fg->cached_imported_end))
-                    s->phys.subs[0] = fg->cached_imported_end[i];
+                    s->phys.subs[0][0] = fg->cached_imported_end[i];
                 continue;
             }
             for (uint32_t h = 0; h < fg->heap_count; ++h) {
@@ -1172,8 +1363,8 @@ bool fg_compile(Fg *fg) {
                     const FgAliasBlock *bk = &fg->heaps[h].blocks[b];
                     if (bk->slot_idx != i) continue;
                     s->in_use           = true;
-                    s->first_live_order = bk->first_order;
-                    s->last_live_order  = bk->last_order;
+                    s->first_wave       = bk->first_order;
+                    s->last_wave        = bk->last_order;
                     s->phys.heap_idx    = h;
                     s->phys.heap_offset = bk->offset;
                     s->phys.heap_size   = bk->size;
@@ -1352,9 +1543,25 @@ bool fg_compile(Fg *fg) {
         free(adj); free(indeg); free(crit_lvl); free(scheduled);
     }
 
-    /* 3. Compute [first_live_order, last_live_order] and per-mip last reader/writer */
+    /* 2b. Waves: walk the execution order and keep adding passes to the current
+       wave while they conflict with none of its passes. A wave's barriers are
+       issued as one batch before it, so its passes can overlap on the GPU. */
+    fg->wave_count = 0;
+    for (uint32_t ei = 0, wave_start = 0; ei < fg->exec_count; ++ei) {
+        const FgPassDesc *d = &fg->passes[fg->exec_order[ei]].desc;
+        bool conflict = ei == 0;
+        for (uint32_t k = wave_start; k < ei && !conflict; ++k)
+            conflict = passes_conflict(fg, &fg->passes[fg->exec_order[k]].desc, d);
+        if (conflict) { wave_start = ei; ++fg->wave_count; }
+        fg->passes[fg->exec_order[ei]].wave = fg->wave_count - 1u;
+    }
+    stats.waves = fg->wave_count;
+
+    /* 3. Compute [first_live_order, last_live_order] (exec order), the same in
+       waves (for aliasing) and per-mip last reader/writer */
     for (uint32_t ei = 0; ei < fg->exec_count; ++ei) {
         const FgPassDesc *d = &fg->passes[fg->exec_order[ei]].desc;
+        uint32_t w = fg->passes[fg->exec_order[ei]].wave;
         for (uint32_t i = 0; i < d->color_count; ++i) {
             uint32_t idx = d->colors[i].image.index;
             if (idx && idx <= fg->image_count) {
@@ -1362,6 +1569,7 @@ bool fg_compile(Fg *fg) {
                 s->in_use = true;
                 if (ei < s->first_live_order) s->first_live_order = ei;
                 if (ei > s->last_live_order)  s->last_live_order = ei;
+            note_wave(s, w);
                 if (d->colors[i].mip < FG_MAX_MIPS) s->last_writer_mip[d->colors[i].mip] = ei;
             }
             uint32_t ridx = d->colors[i].resolve.index;
@@ -1370,6 +1578,7 @@ bool fg_compile(Fg *fg) {
                 s->in_use = true;
                 if (ei < s->first_live_order) s->first_live_order = ei;
                 if (ei > s->last_live_order)  s->last_live_order = ei;
+            note_wave(s, w);
                 if (d->colors[i].mip < FG_MAX_MIPS) s->last_writer_mip[d->colors[i].mip] = ei;
             }
         }
@@ -1378,6 +1587,7 @@ bool fg_compile(Fg *fg) {
             s->in_use = true;
             if (ei < s->first_live_order) s->first_live_order = ei;
             if (ei > s->last_live_order)  s->last_live_order = ei;
+            note_wave(s, w);
             if (d->depth.mip < FG_MAX_MIPS) {
                 if (d->depth.read_only) s->last_reader_mip[d->depth.mip] = ei;
                 else s->last_writer_mip[d->depth.mip] = ei;
@@ -1390,6 +1600,7 @@ bool fg_compile(Fg *fg) {
             s->in_use = true;
             if (ei < s->first_live_order) s->first_live_order = ei;
             if (ei > s->last_live_order)  s->last_live_order = ei;
+            note_wave(s, w);
             uint32_t tm = slot_mips(s);
             uint32_t b, e;
             mip_span(tm, d->images[i].mip, d->images[i].mip_count, &b, &e);
@@ -1412,18 +1623,23 @@ bool fg_compile(Fg *fg) {
         MU_ASSERT(fg->cpasses);
     }
 
+    fg->ibar_count = 0;
+    fg->bbar_count = 0;
     for (uint32_t ei = 0; ei < fg->exec_count; ++ei) {
         uint32_t orig_idx = fg->exec_order[ei];
         const FgPassDesc *p = &fg->passes[orig_idx].desc;
         FgCompiledPass *cp = &fg->cpasses[ei];
         memset(cp, 0, sizeof *cp);
         cp->orig_pass_idx = orig_idx;
+        cp->wave          = fg->passes[orig_idx].wave;
+        cp->img_bar_first = fg->ibar_count;
+        cp->buf_bar_first = fg->bbar_count;
 
         /* Inject prior aliased block sync hazards on a transient's first scheduled pass */
         for (uint32_t i = 0; i < fg->image_count; ++i) {
             FgImageSlot *s = &fg->images[i];
             if (!s->imported && s->in_use && s->first_live_order == ei)
-                apply_heap_alias_hazards(fg, s, ei);
+                apply_heap_alias_hazards(fg, s, s->first_wave);
         }
 
         for (uint32_t i = 0; i < p->color_count; ++i) {
@@ -1504,12 +1720,20 @@ bool fg_compile(Fg *fg) {
             }
         }
 
-        for (uint32_t i = 0; i < p->buffer_count && cp->buf_bar_count < MAX_BUFFER_USES; ++i) {
+        for (uint32_t i = 0; i < p->buffer_count; ++i) {
             FgBufferSlot *bs = &fg->buffers[p->buffers[i].buffer.index - 1u];
             VkPipelineStageFlags2 ns; VkAccessFlags2 na; bool nw;
             map_buffer_access(p->buffers[i].access, p->buffers[i].stages, p->kind, &ns, &na, &nw);
+            if (!nw && bs->cur_write)
+                buffer_read_group_union(fg, ei, p->buffers[i].buffer.index, &ns, &na);
             if (bs->cur_write || nw || (!nw && ((bs->cur_stage & ns) != ns || (bs->cur_access & na) != na))) {
-                cp->buf_bars[cp->buf_bar_count++] = (FgCompiledBufBar){
+                if (fg->bbar_count == fg->bbar_cap) {
+                    fg->bbar_cap = fg->bbar_cap ? fg->bbar_cap * 2u : 64u;
+                    fg->bbars = realloc(fg->bbars, fg->bbar_cap * sizeof *fg->bbars);
+                    MU_ASSERT(fg->bbars);
+                }
+                ++cp->buf_bar_count;
+                fg->bbars[fg->bbar_count++] = (FgCompiledBufBar){
                     .fg_buffer_idx = p->buffers[i].buffer.index,
                     .bar = {
                         .buffer     = bs->handle,
@@ -1525,11 +1749,26 @@ bool fg_compile(Fg *fg) {
             bs->cur_write  = nw;
         }
 
-        if (cp->img_bar_count || cp->buf_bar_count) {
-            ++stats.barrier_batches;
-            stats.image_barriers  += cp->img_bar_count;
-            stats.buffer_barriers += cp->buf_bar_count;
+        stats.image_barriers  += cp->img_bar_count;
+        stats.buffer_barriers += cp->buf_bar_count;
+    }
+
+    /* 5b. A wave's passes are consecutive and so are their barrier ranges:
+       the first pass of the wave issues all of them as one batch. */
+    uint32_t max_wave_img = 0, max_wave_buf = 0;
+    for (uint32_t ei = 0, begin = 0; ei < fg->exec_count; ++ei) {
+        FgCompiledPass *cp = &fg->cpasses[ei];
+        if (ei == 0 || cp->wave != fg->cpasses[ei - 1u].wave) {
+            begin = ei;
+            cp->wave_begin = true;
         }
+        FgCompiledPass *wb = &fg->cpasses[begin];
+        wb->wave_img_count += cp->img_bar_count;
+        wb->wave_buf_count += cp->buf_bar_count;
+        bool wave_end = ei + 1u == fg->exec_count || fg->cpasses[ei + 1u].wave != cp->wave;
+        if (wave_end && (wb->wave_img_count || wb->wave_buf_count)) ++stats.barrier_batches;
+        max_wave_img = MU_MAX(max_wave_img, wb->wave_img_count);
+        max_wave_buf = MU_MAX(max_wave_buf, wb->wave_buf_count);
     }
 
     /* 6. Final layout transitions for imported images */
@@ -1537,9 +1776,10 @@ bool fg_compile(Fg *fg) {
     for (uint32_t i = 0; i < fg->image_count; ++i) {
         FgImageSlot *is = &fg->images[i];
         if (!is->imported || is->final_layout == VK_IMAGE_LAYOUT_UNDEFINED) continue;
-        uint32_t tm = slot_mips(is);
-        for (uint32_t m = 0; m < tm; ++m) {
-            FgSubState *st = &is->phys.subs[m];
+        uint32_t tm = slot_mips(is), tl = slot_layers(is);
+        for (uint32_t m = 0; m < tm; ++m)
+        for (uint32_t l = 0; l < tl; ++l) {
+            FgSubState *st = &is->phys.subs[m][l];
             if (st->layout == is->final_layout) continue;
             if (fg->final_bar_count == fg->final_bar_cap) {
                 fg->final_bar_cap *= 2u;
@@ -1578,8 +1818,8 @@ bool fg_compile(Fg *fg) {
                     .dst_access  = dst_a,
                     .mip         = m,
                     .mip_count   = 1u,
-                    .layer       = 0,
-                    .layer_count = VK_REMAINING_ARRAY_LAYERS
+                    .layer       = slot_layers_shared(is) ? 0u : l,
+                    .layer_count = slot_layers_shared(is) ? 0u : 1u /* 0 = all layers */
                 }
             };
             st->layout = is->final_layout;
@@ -1594,7 +1834,20 @@ bool fg_compile(Fg *fg) {
     }
     for (uint32_t i = 0; i < fg->image_count && i < MU_ARRAY_COUNT(fg->cached_imported_end); ++i)
         if (fg->images[i].imported)
-            fg->cached_imported_end[i] = fg->images[i].phys.subs[0];
+            fg->cached_imported_end[i] = fg->images[i].phys.subs[0][0];
+
+    /* Scratch for fg_execute, so steady-state frames do not allocate. */
+    max_wave_img = MU_MAX(max_wave_img, fg->final_bar_count);
+    if (max_wave_img > fg->scratch_img_cap) {
+        fg->scratch_img_cap = max_wave_img;
+        fg->scratch_img = realloc(fg->scratch_img, max_wave_img * sizeof *fg->scratch_img);
+        MU_ASSERT(fg->scratch_img);
+    }
+    if (max_wave_buf > fg->scratch_buf_cap) {
+        fg->scratch_buf_cap = max_wave_buf;
+        fg->scratch_buf = realloc(fg->scratch_buf, max_wave_buf * sizeof *fg->scratch_buf);
+        MU_ASSERT(fg->scratch_buf);
+    }
 
     fg->cached_plan_hash  = plan_hash;
     fg->cached_exec_count = fg->exec_count;
@@ -1620,22 +1873,29 @@ bool fg_execute(Fg *fg, FgStats *out_stats) {
         const FgPassNode *pn = &fg->passes[cp->orig_pass_idx];
         const FgPassDesc *p  = &pn->desc;
 
+        /* One batch per wave: every barrier of every pass in the wave, before its
+           first pass. The passes then run with no barrier between them. */
+        if (cp->wave_begin && (cp->wave_img_count || cp->wave_buf_count)) {
+            for (uint32_t i = 0; i < cp->wave_img_count; ++i) {
+                const FgCompiledImgBar *cb = &fg->ibars[cp->img_bar_first + i];
+                fg->scratch_img[i] = cb->bar;
+                fg->scratch_img[i].image = fg->images[cb->fg_image_idx - 1u].handle;
+            }
+            for (uint32_t i = 0; i < cp->wave_buf_count; ++i) {
+                const FgCompiledBufBar *cb = &fg->bbars[cp->buf_bar_first + i];
+                fg->scratch_buf[i] = cb->bar;
+                fg->scratch_buf[i].buffer = fg->buffers[cb->fg_buffer_idx - 1u].handle;
+            }
+            gpu_cmd_barriers(cmd, fg->scratch_img, cp->wave_img_count, fg->scratch_buf, cp->wave_buf_count);
+        }
+
         Pass *rp = NULL;
         if (p->kind == PASS_GRAPHICS) {
             GpuGraphicsPass gp = {
                 .name = p->name, .pipe = p->pipe, .state = p->state,
                 .width = p->width, .height = p->height,
-                .color_count = cp->color_count, .has_depth = cp->has_depth,
-                .img_barrier_count = cp->img_bar_count, .buf_barrier_count = cp->buf_bar_count
+                .color_count = cp->color_count, .has_depth = cp->has_depth
             };
-            for (uint32_t i = 0; i < cp->img_bar_count; ++i) {
-                gp.img_barriers[i] = cp->img_bars[i].bar;
-                gp.img_barriers[i].image = fg->images[cp->img_bars[i].fg_image_idx - 1u].handle;
-            }
-            for (uint32_t i = 0; i < cp->buf_bar_count; ++i) {
-                gp.buf_barriers[i] = cp->buf_bars[i].bar;
-                gp.buf_barriers[i].buffer = fg->buffers[cp->buf_bars[i].fg_buffer_idx - 1u].handle;
-            }
             for (uint32_t i = 0; i < cp->color_count; ++i) {
                 gp.colors[i] = cp->colors[i].attach;
                 gp.colors[i].image.image = fg->images[cp->colors[i].fg_image_idx - 1u].handle;
@@ -1648,19 +1908,7 @@ bool fg_execute(Fg *fg, FgStats *out_stats) {
             }
             rp = gpu_pass_graphics(cmd, &gp);
         } else {
-            GpuComputePass compute = {
-                .name = p->name, .pipe = p->pipe,
-                .img_barrier_count = cp->img_bar_count, .buf_barrier_count = cp->buf_bar_count
-            };
-            for (uint32_t i = 0; i < cp->img_bar_count; ++i) {
-                compute.img_barriers[i] = cp->img_bars[i].bar;
-                compute.img_barriers[i].image = fg->images[cp->img_bars[i].fg_image_idx - 1u].handle;
-            }
-            for (uint32_t i = 0; i < cp->buf_bar_count; ++i) {
-                compute.buf_barriers[i] = cp->buf_bars[i].bar;
-                compute.buf_barriers[i].buffer = fg->buffers[cp->buf_bars[i].fg_buffer_idx - 1u].handle;
-            }
-            rp = gpu_pass_compute(cmd, &compute);
+            rp = gpu_pass_compute(cmd, &(GpuComputePass){ .name = p->name, .pipe = p->pipe });
         }
 
         for (uint32_t ci = 0; ci < pn->cmd_count; ++ci)
@@ -1670,33 +1918,11 @@ bool fg_execute(Fg *fg, FgStats *out_stats) {
     }
 
     if (fg->final_bar_count) {
-        VkImageMemoryBarrier2 *vk_bars = calloc(fg->final_bar_count, sizeof *vk_bars);
-        MU_ASSERT(vk_bars);
         for (uint32_t i = 0; i < fg->final_bar_count; ++i) {
-            const FgCompiledImgBar *cb = &fg->final_bars[i];
-            const FgImageSlot *is = &fg->images[cb->fg_image_idx - 1u];
-            vk_bars[i] = (VkImageMemoryBarrier2){
-                .sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-                .srcStageMask        = cb->bar.src_stage,
-                .srcAccessMask       = cb->bar.src_access,
-                .dstStageMask        = cb->bar.dst_stage,
-                .dstAccessMask       = cb->bar.dst_access,
-                .oldLayout           = cb->bar.old_layout,
-                .newLayout           = cb->bar.new_layout,
-                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .image               = gpu_raw_image(fg->gpu, is->handle),
-                .subresourceRange    = { is->is_depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT,
-                                         cb->bar.mip, cb->bar.mip_count, 0, VK_REMAINING_ARRAY_LAYERS }
-            };
+            fg->scratch_img[i] = fg->final_bars[i].bar;
+            fg->scratch_img[i].image = fg->images[fg->final_bars[i].fg_image_idx - 1u].handle;
         }
-        VkDependencyInfo dep = {
-            .sType                   = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-            .imageMemoryBarrierCount = fg->final_bar_count,
-            .pImageMemoryBarriers    = vk_bars
-        };
-        gpu_cmd_barrier(cmd, &dep);
-        free(vk_bars);
+        gpu_cmd_barriers(cmd, fg->scratch_img, fg->final_bar_count, NULL, 0);
     }
 
     bool ok = gpu_cmd_end_and_submit(fg->gpu, cmd);
@@ -1704,7 +1930,7 @@ bool fg_execute(Fg *fg, FgStats *out_stats) {
         for (uint32_t i = 0; i < fg->image_count; ++i) {
             FgImageSlot *is = &fg->images[i];
             if (!is->imported) continue;
-            const FgSubState *st = &is->phys.subs[0];
+            const FgSubState *st = &is->phys.subs[0][0];
             VkImageLayout layout = is->final_layout != VK_IMAGE_LAYOUT_UNDEFINED ? is->final_layout : st->layout;
             if (layout != VK_IMAGE_LAYOUT_UNDEFINED) {
                 gpu_mark_image_layout(fg->gpu, is->handle, layout, st->stage, st->write ? st->access : 0);
@@ -1726,8 +1952,8 @@ void fg_dump_plan(const Fg *fg, FILE *out) {
     double saved_pct = st->transient_unaliased_bytes
         ? 100.0 * (1.0 - (double)st->transient_aliased_bytes / (double)st->transient_unaliased_bytes)
         : 0.0;
-    fprintf(out, "fg plan  submitted=%u culled=%u reordered=%u batches=%u img_barriers=%u buf_barriers=%u rar_skipped=%u heaps=%u unaliased=%lluB aliased=%lluB (saved %.1f%%) cache=%s\n",
-            st->passes_submitted, st->passes_culled, st->passes_reordered,
+    fprintf(out, "fg plan  submitted=%u culled=%u reordered=%u waves=%u batches=%u img_barriers=%u buf_barriers=%u rar_skipped=%u heaps=%u unaliased=%lluB aliased=%lluB (saved %.1f%%) cache=%s\n",
+            st->passes_submitted, st->passes_culled, st->passes_reordered, st->waves,
             st->barrier_batches, st->image_barriers, st->buffer_barriers,
             st->rar_barriers_skipped, st->alias_heaps,
             (unsigned long long)st->transient_unaliased_bytes,
@@ -1736,8 +1962,8 @@ void fg_dump_plan(const Fg *fg, FILE *out) {
     for (uint32_t ei = 0; ei < fg->exec_count; ++ei) {
         const FgCompiledPass *cp = &fg->cpasses[ei];
         const FgPassNode *pn = &fg->passes[cp->orig_pass_idx];
-        fprintf(out, "  [%u] orig#%u %-20s kind=%s colors=%u imgs=%u bufs=%u img_bars=%u buf_bars=%u cmds=%u\n",
-                ei, cp->orig_pass_idx, pn->desc.name ? pn->desc.name : "<unnamed>",
+        fprintf(out, "  [%u] wave %u%s orig#%u %-20s kind=%s colors=%u imgs=%u bufs=%u img_bars=%u buf_bars=%u cmds=%u\n",
+                ei, cp->wave, cp->wave_begin ? "*" : " ", cp->orig_pass_idx, pn->desc.name ? pn->desc.name : "<unnamed>",
                 pn->desc.kind == PASS_COMPUTE ? "COMPUTE" : "GRAPHICS",
                 pn->desc.color_count, pn->desc.image_count, pn->desc.buffer_count,
                 cp->img_bar_count, cp->buf_bar_count, pn->cmd_count);
@@ -1758,8 +1984,8 @@ void fg_dump_json(const Fg *fg, const char *path) {
     if (!f) return;
     const FgStats *st = &fg->last_stats;
     fprintf(f, "{\n");
-    fprintf(f, "  \"passes_submitted\": %u, \"passes_culled\": %u, \"passes_reordered\": %u,\n",
-            st->passes_submitted, st->passes_culled, st->passes_reordered);
+    fprintf(f, "  \"passes_submitted\": %u, \"passes_culled\": %u, \"passes_reordered\": %u, \"waves\": %u,\n",
+            st->passes_submitted, st->passes_culled, st->passes_reordered, st->waves);
     fprintf(f, "  \"barrier_batches\": %u, \"image_barriers\": %u, \"buffer_barriers\": %u,\n",
             st->barrier_batches, st->image_barriers, st->buffer_barriers);
     fprintf(f, "  \"rar_barriers_skipped\": %u, \"alias_heaps\": %u,\n",
@@ -1772,8 +1998,8 @@ void fg_dump_json(const Fg *fg, const char *path) {
     for (uint32_t ei = 0; ei < fg->exec_count; ++ei) {
         const FgCompiledPass *cp = &fg->cpasses[ei];
         const FgPassNode *pn = &fg->passes[cp->orig_pass_idx];
-        fprintf(f, "    {\"exec\": %u, \"orig\": %u, \"name\": \"%s\", \"kind\": \"%s\", \"img_barriers\": %u, \"buf_barriers\": %u}%s\n",
-                ei, cp->orig_pass_idx, pn->desc.name ? pn->desc.name : "unnamed",
+        fprintf(f, "    {\"exec\": %u, \"wave\": %u, \"orig\": %u, \"name\": \"%s\", \"kind\": \"%s\", \"img_barriers\": %u, \"buf_barriers\": %u}%s\n",
+                ei, cp->wave, cp->orig_pass_idx, pn->desc.name ? pn->desc.name : "unnamed",
                 pn->desc.kind == PASS_COMPUTE ? "COMPUTE" : "GRAPHICS",
                 cp->img_bar_count, cp->buf_bar_count,
                 (ei + 1u < fg->exec_count) ? "," : "");
@@ -1792,6 +2018,27 @@ void fg_dump_json(const Fg *fg, const char *path) {
     fclose(f);
 }
 
+static void emit_sub(FILE *f, const char *field, uint32_t fg_idx, const ImageSub *s) {
+    fprintf(f, " .%s = { .image = imgs[%u], .mip = %u, .mip_count = %u, .layer = %u, .layer_count = %u, .stencil_only = %s },",
+            field, fg_idx - 1u, s->mip, s->mip_count, s->layer, s->layer_count, s->stencil_only ? "true" : "false");
+}
+
+static void emit_attach(FILE *f, const char *field, int index, const GpuRenderPassAttach *a,
+                        uint32_t fg_idx, uint32_t fg_resolve_idx) {
+    if (index >= 0) fprintf(f, "            .%s[%d] = {", field, index);
+    else            fprintf(f, "            .%s = {", field);
+    emit_sub(f, "image", fg_idx, &a->image);
+    if (fg_resolve_idx) {
+        emit_sub(f, "resolve", fg_resolve_idx, &a->resolve);
+        fprintf(f, " .resolve_mode = %u, .resolve_layout = (VkImageLayout)%d,", a->resolve_mode, (int)a->resolve_layout);
+    }
+    fprintf(f, "\n                .load = (Load)%d, .store = (Store)%d, .layout = (VkImageLayout)%d,"
+               " .clear = { %ff, %ff, %ff, %ff }, .read_only = %s },\n",
+            (int)a->load, (int)a->store, (int)a->layout,
+            (double)a->clear[0], (double)a->clear[1], (double)a->clear[2], (double)a->clear[3],
+            a->read_only ? "true" : "false");
+}
+
 void fg_emit_c(const Fg *fg, const char *path) {
     if (!fg || !path) return;
     FILE *f = fopen(path, "w");
@@ -1803,39 +2050,56 @@ void fg_emit_c(const Fg *fg, const char *path) {
         const FgCompiledPass *cp = &fg->cpasses[ei];
         const FgPassNode *pn = &fg->passes[cp->orig_pass_idx];
         const FgPassDesc *p  = &pn->desc;
+        if (cp->wave_begin && (cp->wave_img_count || cp->wave_buf_count)) {
+            fprintf(f, "    /* wave %u */\n    gpu_cmd_barriers(cmd,\n", cp->wave);
+            if (cp->wave_img_count) {
+                fprintf(f, "        (GpuImgBarrier[]){\n");
+                for (uint32_t i = 0; i < cp->wave_img_count; ++i) {
+                    const FgCompiledImgBar *cb = &fg->ibars[cp->img_bar_first + i];
+                    const GpuImgBarrier *b = &cb->bar;
+                    fprintf(f, "            { .image = imgs[%u], .old_layout = (VkImageLayout)%d, .new_layout = (VkImageLayout)%d,"
+                               " .src_stage = 0x%llxULL, .src_access = 0x%llxULL, .dst_stage = 0x%llxULL, .dst_access = 0x%llxULL,"
+                               " .mip = %u, .mip_count = %u, .layer = %u, .layer_count = %u, .by_region = %s },\n",
+                            cb->fg_image_idx - 1u, (int)b->old_layout, (int)b->new_layout,
+                            (unsigned long long)b->src_stage, (unsigned long long)b->src_access,
+                            (unsigned long long)b->dst_stage, (unsigned long long)b->dst_access,
+                            b->mip, b->mip_count, b->layer, b->layer_count, b->by_region ? "true" : "false");
+                }
+                fprintf(f, "        }, %u,\n", cp->wave_img_count);
+            } else {
+                fprintf(f, "        NULL, 0,\n");
+            }
+            if (cp->wave_buf_count) {
+                fprintf(f, "        (GpuBufBarrier[]){\n");
+                for (uint32_t i = 0; i < cp->wave_buf_count; ++i) {
+                    const FgCompiledBufBar *cb = &fg->bbars[cp->buf_bar_first + i];
+                    fprintf(f, "            { .buffer = bufs[%u], .src_stage = 0x%llxULL, .src_access = 0x%llxULL,"
+                               " .dst_stage = 0x%llxULL, .dst_access = 0x%llxULL },\n",
+                            cb->fg_buffer_idx - 1u,
+                            (unsigned long long)cb->bar.src_stage, (unsigned long long)cb->bar.src_access,
+                            (unsigned long long)cb->bar.dst_stage, (unsigned long long)cb->bar.dst_access);
+                }
+                fprintf(f, "        }, %u);\n", cp->wave_buf_count);
+            } else {
+                fprintf(f, "        NULL, 0);\n");
+            }
+        }
         fprintf(f, "    {\n        Pass *p = %s(cmd, &(%s){\n",
                 p->kind == PASS_COMPUTE ? "gpu_pass_compute" : "gpu_pass_graphics",
                 p->kind == PASS_COMPUTE ? "GpuComputePass" : "GpuGraphicsPass");
-        fprintf(f, "            .name = \"%s\",\n", p->name ? p->name : "pass");
+        fprintf(f, "            .name = \"%s\", .pipe = pipes[%u], /* pipes[] indexed by submit order */\n",
+                p->name ? p->name : "pass", cp->orig_pass_idx);
         if (p->kind == PASS_GRAPHICS) {
+            fprintf(f, "            .width = %u, .height = %u,\n", p->width, p->height);
             fprintf(f, "            .color_count = %u,\n", cp->color_count);
-            if (cp->color_count) {
-                fprintf(f, "            .colors = { ");
-                for (uint32_t i = 0; i < cp->color_count; ++i)
-                    fprintf(f, "gpu_attach_%s(imgs[%u])%s",
-                            cp->colors[i].attach.load == LOAD_CLEAR ? "clear" :
-                            cp->colors[i].attach.load == LOAD_KEEP ? "load" : "write",
-                            cp->colors[i].fg_image_idx - 1u,
-                            i + 1u < cp->color_count ? ", " : "");
-                fprintf(f, " },\n");
+            for (uint32_t i = 0; i < cp->color_count; ++i) {
+                emit_attach(f, "colors", (int)i, &cp->colors[i].attach, cp->colors[i].fg_image_idx,
+                            cp->colors[i].fg_resolve_idx);
             }
-            if (cp->has_depth)
-                fprintf(f, "            .depth = gpu_attach_%s(imgs[%u]),\n",
-                        cp->depth.attach.read_only ? "depth_read" : "depth_clear",
-                        cp->depth.fg_image_idx - 1u);
-        }
-        if (cp->img_bar_count) {
-            fprintf(f, "            .img_barriers = {\n");
-            for (uint32_t i = 0; i < cp->img_bar_count; ++i) {
-                const GpuImgBarrier *b = &cp->img_bars[i].bar;
-                fprintf(f, "                gpu_img_barrier%s(imgs[%u], (VkImageLayout)%d, (VkImageLayout)%d, 0x%llxULL, 0x%llxULL, 0x%llxULL, 0x%llxULL),\n",
-                        b->by_region ? "_region" : "",
-                        cp->img_bars[i].fg_image_idx - 1u,
-                        (int)b->old_layout, (int)b->new_layout,
-                        (unsigned long long)b->src_stage, (unsigned long long)b->src_access,
-                        (unsigned long long)b->dst_stage, (unsigned long long)b->dst_access);
+            if (cp->has_depth) {
+                fprintf(f, "            .has_depth = true,\n");
+                emit_attach(f, "depth", -1, &cp->depth.attach, cp->depth.fg_image_idx, 0);
             }
-            fprintf(f, "            },\n");
         }
         fprintf(f, "        });\n        /* TODO: record %u draw/dispatch calls using pass p */\n        pass_end(p);\n    }\n",
                 pn->cmd_count);

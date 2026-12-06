@@ -182,7 +182,7 @@ int main(void)
     Range      vertices, indices, instances, counter, arguments;
     ShaderId   vs, fs, fs_tint, vs_fsq, fs_blit, cs;
     Pipe       pipe_scene, pipe_tint, pipe_depth, pipe_blit, pipe_pattern;
-    Image      color, depth, pattern, msaa, checker, mips, chain, shadow, depth_view, depth_read, levels, quad, clip, follow, follow_small, follow_dot;
+    Image      color, depth, pattern, msaa, checker, mips, chain, shadow, depth_view, depth_rd_img, levels, quad, clip, follow, follow_small, follow_dot;
     Buffer     big, host, dispatch_arguments;
     const FrameStats *stats;
     uint8_t   *blob;
@@ -301,7 +301,7 @@ int main(void)
     pattern = image_storage(g, 64, 64, FMT_RGBA8_UNORM);
     shadow     = image_depth(g, DEPTH_SIZE, DEPTH_SIZE);
     depth_view = image_color(g, DEPTH_SIZE, DEPTH_SIZE, FMT_RGBA16F);
-    depth_read = image_color(g, DEPTH_SIZE, DEPTH_SIZE, FMT_RGBA16F);
+    depth_rd_img = image_color(g, DEPTH_SIZE, DEPTH_SIZE, FMT_RGBA16F);
     quad       = image_from_bytes(g, 2, 2, FMT_RGBA8_UNORM, QUAD, 16);
     clip       = image_create(g, &(ImageDesc){ .name = "clip", .width = CLIP_SIZE, .height = CLIP_SIZE, .format = FMT_RGBA8_UNORM, .usage = IMG_ATTACH | IMG_XFER_SRC });
     linear  = sampler_linear_repeat(g);
@@ -322,14 +322,13 @@ int main(void)
     push.sampler_id = sampler_id(g, nearest);
     {
         fg_begin(fg);
-        FgImage fg_chain = fg_import_image(fg, chain, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, false);
+        FgImage fg_chain = fg_import_ex(fg, chain, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, false);
         SmokeDrawCtx mip_ctx = { .pipe = pipe_blit, .push = push };
         fg_add_pass(fg, &(FgPassDesc){
             .name = "mip", .width = 2, .height = 2,
-            .colors = { { .image = fg_chain, .mip = 1, .load = DONT_CARE } },
-            .color_count = 1,
-            .images = { { .image = fg_chain, .access = FG_READ_SAMPLED, .stages = STAGE_FRAGMENT, .mip = 0, .mip_count = 1 } },
-            .image_count = 1, .record = rec_draw, .user = &mip_ctx, .has_side_effects = true
+            .colors = { rt_mip(fg_chain, 1, LOAD_DISCARD) },
+            .images = { tex_mip(fg_chain, 0, 1) },
+            .record = rec_draw, .user = &mip_ctx, .has_side_effects = true
         });
         fg_execute(fg, NULL);
     }
@@ -357,12 +356,12 @@ int main(void)
     push.storage_id = image_sub_storage_id(g, SUB_MIP(levels, 1, 1));
     {
         fg_begin(fg);
-        FgImage fg_lvl = fg_import_image(fg, levels, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, false);
+        FgImage fg_lvl = fg_import_ex(fg, levels, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, false);
         SmokeDispatchCtx lvl_ctx = { .push = push, .gx = LEVEL_SIZE / 16, .gy = LEVEL_SIZE / 16, .gz = 1 };
         fg_add_pass(fg, &(FgPassDesc){
             .name = "level", .kind = PASS_COMPUTE, .pipe = pipe_pattern,
-            .images = { { .image = fg_lvl, .access = FG_WRITE_STORAGE, .stages = STAGE_COMPUTE, .mip = 1, .mip_count = 1 } },
-            .image_count = 1, .record = rec_dispatch, .user = &lvl_ctx, .has_side_effects = true
+            .images = { img_mip_use(fg_lvl, 1, 1, FG_WRITE_STORAGE, STAGE_COMPUTE) },
+            .record = rec_dispatch, .user = &lvl_ctx, .has_side_effects = true
         });
         fg_execute(fg, NULL);
     }
@@ -397,24 +396,24 @@ int main(void)
     push.sampler_id = sampler_id(g, nearest);
     {
         fg_begin(fg);
-        FgImage fg_q = fg_import_image(fg, quad, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false);
-        FgImage fg_f = fg_import_image(fg, follow, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, false);
-        FgImage fg_fs = fg_import_image(fg, follow_small, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false);
-        FgImage fg_fd = fg_import_image(fg, follow_dot, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false);
+        FgImage fg_q  = fg_history(fg, quad);
+        FgImage fg_f  = fg_import_ex(fg, follow, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, false);
+        FgImage fg_fs = fg_import(fg, follow_small);
+        FgImage fg_fd = fg_import(fg, follow_dot);
         SmokeDrawCtx f_ctx = { .pipe = pipe_blit, .push = push };
         fg_add_pass(fg, &(FgPassDesc){
             .name = "follow", .width = W, .height = H,
-            .colors = { { .image = fg_f, .load = DONT_CARE } }, .color_count = 1,
-            .images = { { .image = fg_q, .access = FG_READ_SAMPLED, .stages = STAGE_FRAGMENT } }, .image_count = 1,
+            .colors = { rt_write(fg_f) },
+            .images = { tex(fg_q) },
             .record = rec_draw, .user = &f_ctx, .has_side_effects = true
         });
         fg_add_pass(fg, &(FgPassDesc){
             .name = "follow small", .width = 1, .height = 1,
             .colors = {
-                { .image = fg_fs, .mip = 5, .load = CLEAR, .clear = { 0.2f, 0.4f, 0.6f, 1.0f } },
-                { .image = fg_fd, .load = CLEAR, .clear = { 0.6f, 0.4f, 0.2f, 1.0f } }
+                { .image = fg_fs, .mip = 5, .load = LOAD_CLEAR, .clear = { 0.2f, 0.4f, 0.6f, 1.0f } },
+                rt_clear(fg_fd, 0.6f, 0.4f, 0.2f, 1.0f)
             },
-            .color_count = 2, .record = rec_noop, .has_side_effects = true
+            .record = rec_noop, .has_side_effects = true
         });
         fg_execute(fg, NULL);
     }
@@ -449,16 +448,16 @@ int main(void)
     frame_begin(g);
     {
         fg_begin(fg);
-        FgImage fg_q = fg_import_image(fg, quad, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false);
-        FgImage fg_c = fg_import_image(fg, clip, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, false);
+        FgImage fg_q = fg_history(fg, quad);
+        FgImage fg_c = fg_import_ex(fg, clip, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, false);
         SmokeOverCtx over_ctx[MAX_PASSES + 6];
         for (i = 0; i < MAX_PASSES + 6; ++i)
         {
             over_ctx[i] = (SmokeOverCtx){ .pipe = pipe_blit, .push = push, .scoped = i >= MAX_PASSES - 2 };
             fg_add_pass(fg, &(FgPassDesc){
                 .name = "over", .width = CLIP_SIZE, .height = CLIP_SIZE,
-                .colors = { { .image = fg_c, .load = DONT_CARE } }, .color_count = 1,
-                .images = { { .image = fg_q, .access = FG_READ_SAMPLED, .stages = STAGE_FRAGMENT } }, .image_count = 1,
+                .colors = { rt_write(fg_c) },
+                .images = { tex(fg_q) },
                 .record = rec_over, .user = &over_ctx[i], .has_side_effects = true
             });
         }
@@ -499,19 +498,19 @@ int main(void)
         push.storage_id    = image_storage_id(g, pattern);
 
         fg_begin(fg);
-        FgImage  fg_pat  = fg_import_image(fg, pattern, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false);
-        FgImage  fg_shd  = fg_import_image(fg, shadow, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, true);
-        FgImage  fg_dr   = fg_import_image(fg, depth_read, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, false);
-        FgImage  fg_dv   = fg_import_image(fg, depth_view, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, false);
-        FgImage  fg_msaa = fg_import_image(fg, msaa, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, false);
-        FgImage  fg_col  = fg_import_image(fg, color, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false);
-        FgImage  fg_dep  = fg_import_image(fg, depth, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, true);
-        FgImage  fg_quad = fg_import_image(fg, quad, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false);
-        FgImage  fg_clip = fg_import_image(fg, clip, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, false);
-        FgImage  fg_out  = fg_import_image(fg, frame_image(g), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, false);
-        FgBuffer fg_darg = fg_import_buffer(fg, dispatch_arguments, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0);
-        FgBuffer fg_arg  = fg_import_buffer(fg, arguments.buffer, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0);
-        FgBuffer fg_cnt  = fg_import_buffer(fg, counter.buffer, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0);
+        FgImage  fg_pat  = fg_import(fg, pattern);
+        FgImage  fg_shd  = fg_import(fg, shadow);
+        FgImage  fg_dr   = fg_import_ex(fg, depth_rd_img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, false);
+        FgImage  fg_dv   = fg_import_ex(fg, depth_view, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, false);
+        FgImage  fg_msaa = fg_import_ex(fg, msaa, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, false);
+        FgImage  fg_col  = fg_import(fg, color);
+        FgImage  fg_dep  = fg_import_ex(fg, depth, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, true);
+        FgImage  fg_quad = fg_history(fg, quad);
+        FgImage  fg_clip = fg_import_ex(fg, clip, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, false);
+        FgImage  fg_out  = fg_import_ex(fg, frame_image(g), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, false);
+        FgBuffer fg_darg = fg_buf(fg, dispatch_arguments);
+        FgBuffer fg_arg  = fg_buf(fg, arguments.buffer);
+        FgBuffer fg_cnt  = fg_buf(fg, counter.buffer);
 
         /* the same 8x8 groups, from the argument buffer on odd frames */
         SmokePatternCtx pat_ctx = {
@@ -521,8 +520,8 @@ int main(void)
         };
         fg_add_pass(fg, &(FgPassDesc){
             .name = "pattern", .kind = PASS_COMPUTE, .pipe = pipe_pattern,
-            .images = { { .image = fg_pat, .access = FG_WRITE_STORAGE, .stages = STAGE_COMPUTE } }, .image_count = 1,
-            .buffers = { { .buffer = fg_darg, .access = FG_READ_INDIRECT } }, .buffer_count = 1,
+            .images = { img_w(fg_pat) },
+            .buffers = { indirect_buf(fg_darg) },
             .record = rec_pattern, .user = &pat_ctx, .has_side_effects = true
         });
 
@@ -532,7 +531,7 @@ int main(void)
         };
         fg_add_pass(fg, &(FgPassDesc){
             .name = "depth only", .width = DEPTH_SIZE, .height = DEPTH_SIZE,
-            .depth = { .image = fg_shd, .load = CLEAR, .clear = { 0.0f, 0, 0, 0 } }, .has_depth = true,
+            .depth = depth_clear(fg_shd, 0.0f),
             .record = rec_depth_only, .user = &depth_ctx, .has_side_effects = true
         });
 
@@ -545,9 +544,9 @@ int main(void)
         };
         fg_add_pass(fg, &(FgPassDesc){
             .name = "depth read", .width = DEPTH_SIZE, .height = DEPTH_SIZE,
-            .colors = { { .image = fg_dr, .load = CLEAR, .clear = { 0.25f, 0.5f, 0.75f, 1.0f } } }, .color_count = 1,
-            .depth = { .image = fg_shd, .load = LOAD, .read_only = true }, .has_depth = true,
-            .images = { { .image = fg_shd, .access = FG_READ_SAMPLED, .stages = STAGE_FRAGMENT } }, .image_count = 1,
+            .colors = { rt_clear(fg_dr, 0.25f, 0.5f, 0.75f, 1.0f) },
+            .depth = depth_read(fg_shd),
+            .images = { tex(fg_shd) },
             .record = rec_draw, .user = &dread_ctx, .has_side_effects = true
         });
 
@@ -555,8 +554,8 @@ int main(void)
         SmokeDrawCtx dview_ctx = { .pipe = pipe_blit, .push = push };
         fg_add_pass(fg, &(FgPassDesc){
             .name = "depth view", .width = DEPTH_SIZE, .height = DEPTH_SIZE,
-            .colors = { { .image = fg_dv, .load = DONT_CARE } }, .color_count = 1,
-            .images = { { .image = fg_shd, .access = FG_READ_SAMPLED, .stages = STAGE_FRAGMENT } }, .image_count = 1,
+            .colors = { rt_write(fg_dv) },
+            .images = { tex(fg_shd) },
             .record = rec_draw, .user = &dview_ctx, .has_side_effects = true
         });
 
@@ -568,10 +567,10 @@ int main(void)
         };
         fg_add_pass(fg, &(FgPassDesc){
             .name = "scene", .width = W, .height = H,
-            .colors = { { .image = fg_msaa, .load = CLEAR, .clear = { 0.05f, 0.07f, 0.12f, 1.0f }, .resolve = fg_col } }, .color_count = 1,
-            .depth = { .image = fg_dep, .load = CLEAR }, .has_depth = true,
-            .images = { { .image = fg_pat, .access = FG_READ_SAMPLED, .stages = STAGE_FRAGMENT } }, .image_count = 1,
-            .buffers = { { .buffer = fg_arg, .access = FG_READ_INDIRECT }, { .buffer = fg_cnt, .access = FG_READ_INDIRECT } }, .buffer_count = 2,
+            .colors = { rt_msaa(fg_msaa, fg_col, 0.05f, 0.07f, 0.12f, 1.0f) },
+            .depth = depth_clear(fg_dep, 0.0f),
+            .images = { tex(fg_pat) },
+            .buffers = { indirect_buf(fg_arg), indirect_buf(fg_cnt) },
             .record = rec_scene, .user = &scene_ctx, .has_side_effects = true
         });
 
@@ -582,8 +581,8 @@ int main(void)
         };
         fg_add_pass(fg, &(FgPassDesc){
             .name = "clip", .width = CLIP_SIZE, .height = CLIP_SIZE,
-            .colors = { { .image = fg_clip, .load = CLEAR, .clear = { 0.0f, 0.0f, 0.0f, 1.0f } } }, .color_count = 1,
-            .images = { { .image = fg_quad, .access = FG_READ_SAMPLED, .stages = STAGE_FRAGMENT } }, .image_count = 1,
+            .colors = { rt_clear(fg_clip, 0, 0, 0, 1) },
+            .images = { tex(fg_quad) },
             .record = rec_clip, .user = &clip_ctx, .has_side_effects = true
         });
 
@@ -591,8 +590,8 @@ int main(void)
         SmokeDrawCtx blit_ctx = { .pipe = pipe_blit, .push = push };
         fg_add_pass(fg, &(FgPassDesc){
             .name = "blit", .width = W, .height = H,
-            .colors = { { .image = fg_out, .load = DONT_CARE } }, .color_count = 1,
-            .images = { { .image = fg_col, .access = FG_READ_SAMPLED, .stages = STAGE_FRAGMENT } }, .image_count = 1,
+            .colors = { rt_write(fg_out) },
+            .images = { tex(fg_col) },
             .record = rec_blit_final, .user = &blit_ctx, .has_side_effects = true
         });
         fg_execute(fg, NULL);
@@ -643,7 +642,7 @@ int main(void)
     bytes_back = readback_image(g, SUB(depth_view), (DataSpan){ depth_back, sizeof depth_back });
     readback_ready(g, bytes_back, true);
     readback_release(g, bytes_back);
-    bytes_back = readback_image(g, SUB(depth_read), (DataSpan){ read_back, sizeof read_back });
+    bytes_back = readback_image(g, SUB(depth_rd_img), (DataSpan){ read_back, sizeof read_back });
     readback_ready(g, bytes_back, true);
     readback_release(g, bytes_back);
     bytes_back = readback_image(g, SUB(clip), (DataSpan){ clip_back, sizeof clip_back });
@@ -685,7 +684,7 @@ int main(void)
     image_destroy(g, pattern);
     image_destroy(g, shadow);
     image_destroy(g, depth_view);
-    image_destroy(g, depth_read);
+    image_destroy(g, depth_rd_img);
     image_destroy(g, quad);
     image_destroy(g, clip);
     buffer_destroy(g, dispatch_arguments);

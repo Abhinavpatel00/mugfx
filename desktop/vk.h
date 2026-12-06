@@ -38,6 +38,7 @@ typedef struct DataSpan {
 } DataSpan;
 
 #define BYTE_SPAN(x) ((DataSpan){ &(x), (uint32_t)sizeof(x) })
+#define SPAN_NIL     ((DataSpan){ NULL, 0 })
 
 // ============================================================
 // 2. HANDLES
@@ -641,6 +642,10 @@ static inline Pipe pipe_compute(Gpu *g, ShaderId cs) {
         .compute = cs
     });
 }
+static inline Pipe pipe_gfx(Gpu *g, ShaderId vs, ShaderId fs, Format color_fmt) {
+    (void)color_fmt;
+    return pipe_graphics(g, vs, fs);
+}
 
 // ============================================================
 // 11. DRAW STATE
@@ -1016,6 +1021,7 @@ VkImage  gpu_raw_image(const Gpu *g, Image img);
 VkBuffer gpu_raw_buffer(const Gpu *g, Buffer b);
 uint32_t gpu_image_mips(const Gpu *g, Image img);
 uint32_t gpu_image_layers(const Gpu *g, Image img);
+bool     gpu_image_is_depth(const Gpu *g, Image img);
 void     gpu_image_sync_state(const Gpu *g, Image img, uint32_t mip, VkImageLayout *layout,
                               VkPipelineStageFlags2 *stages, VkAccessFlags2 *access, bool *written);
 void     gpu_mark_image_layout(Gpu *g, Image img, VkImageLayout layout,
@@ -1081,6 +1087,20 @@ void dispatch_indirect(
     DataSpan push,
     Range arguments
 );
+
+// Push-free / typed-push shortcuts & scoped manual pass blocks (zero overhead)
+static inline void draw_n(Pass *p, uint32_t vertices)                                    { draw(p, SPAN_NIL, vertices, 1u); }
+static inline void draw_inst(Pass *p, uint32_t vertices, uint32_t instances)             { draw(p, SPAN_NIL, vertices, instances); }
+#define            draw_push(p, push_val, verts, inst)                                     draw((p), BYTE_SPAN(push_val), (verts), (inst))
+static inline void draw_idx_n(Pass *p, uint32_t indices, uint32_t instances)             { draw_indexed(p, SPAN_NIL, indices, instances); }
+#define            draw_idx_push(p, push_val, indices, inst)                               draw_indexed((p), BYTE_SPAN(push_val), (indices), (inst))
+static inline void dispatch_n(Pass *p, uint32_t x, uint32_t y, uint32_t z)               { dispatch(p, SPAN_NIL, x, y, z); }
+#define            dispatch_push(p, push_val, x, y, z)                                     dispatch((p), BYTE_SPAN(push_val), (x), (y), (z))
+
+#define GPU_GFX(cmd_, p_, ...) \
+    for (Pass *p_ = gpu_pass_graphics((cmd_), &(GpuGraphicsPass){ __VA_ARGS__ }); p_; pass_end(p_), p_ = NULL)
+#define GPU_COMP(cmd_, p_, ...) \
+    for (Pass *p_ = gpu_pass_compute((cmd_), &(GpuComputePass){ __VA_ARGS__ }); p_; pass_end(p_), p_ = NULL)
 
 // ============================================================
 // 17. PUSH CONSTANT ABI

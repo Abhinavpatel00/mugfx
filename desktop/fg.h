@@ -1,17 +1,6 @@
 #pragma once
 
-// fg.h -- concise, predictable, zero-steady-state-overhead frame graph over desktop/vk.h.
-//
-// Features:
-//   - Unified StageFlags bitmask + Load/Store enums (zero translation across HAL & FG)
-//   - Inline recording (`fg_pass` ... `pass_end`) + optional `.record` callback
-//   - Immediate transient handles & bindless IDs (`fg_sampled_id`, `fg_sub_sampled_id`)
-//     valid during inline recording before `fg_execute()`
-//   - 3 schedule modes: `FG_SCHED_DECLARED`, `FG_SCHED_OPT`, `FG_SCHED_EXPLICIT`
-//   - Dead-pass culling, dead-attachment `STORE_DISCARD`, Read Access Groups,
-//     per-mip Sync2 barriers, and cross-format `VkDeviceMemory` aliasing (`GpuAliasHeap`)
-//   - Steady-state structural plan caching (0 allocations / 0 descriptor writes per frame)
-//   - Barrier-blame plan dumps (`fg_dump_plan`, `fg_dump_json`) & manual HAL codegen (`fg_emit_c`)
+// fg.h -- bindless-first, zero-steady-state-overhead frame graph over desktop/vk.h.
 
 #include "vk.h"
 #include <stdio.h>
@@ -21,8 +10,6 @@ extern "C" {
 #endif
 
 typedef struct Fg Fg;
-typedef Fg FrameGraph;
-
 typedef struct FgImage  { uint32_t index; } FgImage;
 typedef struct FgBuffer { uint32_t index; } FgBuffer;
 
@@ -32,9 +19,9 @@ typedef struct FgImageSub {
     uint16_t layer, layer_count;
 } FgImageSub;
 
-#define FG_IMAGE_NIL  ((FgImage){0})
-#define FG_BUFFER_NIL ((FgBuffer){0})
-#define FG_SUB(img)   ((FgImageSub){ .image = (img), .mip_count = 1, .layer_count = 1 })
+#define FG_IMAGE_NIL          ((FgImage){0})
+#define FG_BUFFER_NIL         ((FgBuffer){0})
+#define FG_SUB(img)           ((FgImageSub){ .image = (img), .mip_count = 1, .layer_count = 1 })
 #define FG_SUB_MIP(img, m, n) ((FgImageSub){ .image = (img), .mip = (m), .mip_count = (n), .layer_count = 1 })
 
 typedef enum FgAccess {
@@ -55,7 +42,7 @@ typedef enum FgAccess {
 
 typedef enum FgSchedMode {
     FG_SCHED_DECLARED = 0, // user FIFO order + dead pass culling + barriers + aliasing
-    FG_SCHED_OPT      = 1, // dead pass culling + critical-path & locality reorder + barriers + aliasing
+    FG_SCHED_OPT      = 1, // dead pass culling + critical-path reorder + barriers + aliasing
     FG_SCHED_EXPLICIT = 2  // exact user passes & order (no culling/reordering) + barriers + aliasing
 } FgSchedMode;
 
@@ -68,15 +55,15 @@ typedef struct FgDesc {
 typedef struct FgImageUse {
     FgImage    image;
     FgAccess   access;
-    StageFlags stages;
-    uint32_t   mip, mip_count, layer, layer_count; // 0 = mip 0 / all remaining
-    bool       by_region; // sets VK_DEPENDENCY_BY_REGION_BIT
+    StageFlags stages; // 0 = auto-inferred from pass kind
+    uint32_t   mip, mip_count, layer, layer_count;
+    bool       by_region;
 } FgImageUse;
 
 typedef struct FgBufferUse {
     FgBuffer   buffer;
     FgAccess   access;
-    StageFlags stages;
+    StageFlags stages; // 0 = auto-inferred from pass kind/access
 } FgBufferUse;
 
 typedef struct FgAttach {
@@ -93,19 +80,19 @@ typedef void (*FgRecordFn)(Pass *p, void *user);
 
 typedef struct FgPassDesc {
     const char *name;
-    PassKind    kind;         // auto-inferred from pipe when omitted; 0 = PASS_GRAPHICS
+    PassKind    kind;          // auto-inferred from pipe when omitted; 0 = PASS_GRAPHICS
     Pipe        pipe;
-    DrawState   state;        // {0} = draw_state_opaque(samples, CULL_NONE)
-    uint32_t    width, height;// 0 = inferred from first valid attachment
+    DrawState   state;         // {0} = draw_state_opaque(samples, CULL_NONE)
+    uint32_t    width, height; // 0 = inferred from first valid attachment
     FgAttach    colors[MAX_COLOR_ATTACHMENTS];
-    uint32_t    color_count;  // 0 = auto-count non-nil colors[]
+    uint32_t    color_count;   // 0 = auto-count non-nil colors[]
     FgAttach    depth;
-    bool        has_depth;    // auto-set if depth.image is non-nil
+    bool        has_depth;     // auto-set if depth.image is non-nil
     FgImageUse  images[MAX_IMAGE_USES];
-    uint32_t    image_count;  // 0 = auto-count non-nil images[]
+    uint32_t    image_count;   // 0 = auto-count non-nil images[]
     FgBufferUse buffers[MAX_BUFFER_USES];
-    uint32_t    buffer_count; // 0 = auto-count non-nil buffers[]
-    FgRecordFn  record;       // optional callback alternative to fg_pass / pass_end
+    uint32_t    buffer_count;  // 0 = auto-count non-nil buffers[]
+    FgRecordFn  record;        // optional callback alternative to FG_PASS / fg_pass
     void       *user;
     bool        has_side_effects;
 } FgPassDesc;
@@ -114,8 +101,8 @@ typedef struct FgStats {
     uint32_t passes_submitted;
     uint32_t passes_culled;
     uint32_t passes_reordered;
-    uint32_t waves;           // groups of passes that run with no barrier between them
-    uint32_t barrier_batches; // one per wave that needs barriers, plus the final transitions
+    uint32_t waves;
+    uint32_t barrier_batches;
     uint32_t image_barriers;
     uint32_t buffer_barriers;
     uint32_t rar_barriers_skipped;
@@ -132,35 +119,35 @@ void fg_destroy(Fg *fg);
 
 void     fg_begin(Fg *fg);
 void     fg_begin_desc(Fg *fg, const FgDesc *desc);
-FgImage  fg_import(Fg *fg, Image img, VkImageLayout initial_layout,
-                   VkImageLayout final_layout, bool is_depth);
+
 FgImage  fg_transient(Fg *fg, const ImageDesc *desc);
+FgImage  fg_import(Fg *fg, Image img);
+FgImage  fg_import_ex(Fg *fg, Image img, VkImageLayout initial_layout,
+                      VkImageLayout final_layout, bool is_depth);
 FgBuffer fg_import_buffer(Fg *fg, Buffer buf, VkPipelineStageFlags2 initial_stage,
                           VkAccessFlags2 initial_access);
 
-// Ergonomic import helpers
-static inline FgImage fg_import_image(Fg *fg, Image img, VkImageLayout init_l, VkImageLayout final_l, bool is_depth) {
-    return fg_import(fg, img, init_l, final_l, is_depth);
+static inline FgImage fg_rt(Fg *fg, uint32_t w, uint32_t h, Format fmt) {
+    return fg_transient(fg, &(ImageDesc){ .width = w, .height = h, .format = fmt, .usage = IMG_ATTACH | IMG_SAMPLED });
 }
-static inline FgImage fg_transient_image(Fg *fg, const ImageDesc *desc) {
-    return fg_transient(fg, desc);
+static inline FgImage fg_rt_msaa(Fg *fg, uint32_t w, uint32_t h, Format fmt, SampleCount sc) {
+    return fg_transient(fg, &(ImageDesc){ .width = w, .height = h, .format = fmt, .samples = sc, .usage = IMG_ATTACH });
 }
-static inline FgImage fg_import_color(Fg *fg, Image img, VkImageLayout init_l, VkImageLayout final_l) {
-    return fg_import(fg, img, init_l, final_l, false);
+static inline FgImage fg_depth_rt(Fg *fg, uint32_t w, uint32_t h, Format fmt) {
+    return fg_transient(fg, &(ImageDesc){ .width = w, .height = h, .format = fmt, .usage = IMG_ATTACH | IMG_SAMPLED });
 }
-static inline FgImage fg_import_depth(Fg *fg, Image img, VkImageLayout init_l, VkImageLayout final_l) {
-    return fg_import(fg, img, init_l, final_l, true);
+static inline FgImage fg_swapchain(Fg *fg, Image img) {
+    return fg_import_ex(fg, img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, false);
 }
-static inline FgImage fg_import_history(Fg *fg, Image img) {
-    return fg_import(fg, img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false);
+static inline FgImage fg_history(Fg *fg, Image img) {
+    return fg_import_ex(fg, img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false);
 }
-static inline FgImage fg_import_swapchain(Fg *fg, Image img) {
-    return fg_import(fg, img, VK_IMAGE_LAYOUT_UNDEFINED,
-                     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, false);
+static inline FgBuffer fg_buf(Fg *fg, Buffer buf) {
+    return fg_import_buffer(fg, buf, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0);
 }
 
-// Handle & bindless queries (valid IMMEDIATELY after fg_transient/fg_import, even before fg_execute)
+// Handle & bindless ID queries (valid IMMEDIATELY for inline FG_PASS recording)
 Image    fg_image(const Fg *fg, FgImage img);
 Buffer   fg_buffer(const Fg *fg, FgBuffer buf);
 uint32_t fg_sampled_id(Fg *fg, FgImage img);
@@ -168,16 +155,15 @@ uint32_t fg_sub_sampled_id(Fg *fg, FgImageSub sub);
 uint32_t fg_storage_id(Fg *fg, FgImage img);
 uint32_t fg_sub_storage_id(Fg *fg, FgImageSub sub);
 
-static inline Image fg_image_handle(const Fg *fg, FgImage img) { return fg_image(fg, img); }
-static inline Buffer fg_buffer_handle(const Fg *fg, FgBuffer buf) { return fg_buffer(fg, buf); }
+static inline uint32_t fg_id(Fg *fg, FgImage img)        { return fg_sampled_id(fg, img); }
+static inline uint32_t fg_sub_id(Fg *fg, FgImageSub sub) { return fg_sub_sampled_id(fg, sub); }
 
-// Inline 1-loop recording (preferred): open with fg_pass(), close with universal pass_end(p)
+// Pass recording
 Pass *fg_pass(Fg *fg, const FgPassDesc *desc);
-static inline Pass *fg_begin_pass(Fg *fg, const FgPassDesc *desc) { return fg_pass(fg, desc); }
-static inline void  fg_end_pass(Pass *p) { pass_end(p); }
-
-// Optional callback registration
 bool  fg_add_pass(Fg *fg, const FgPassDesc *desc);
+
+#define FG_PASS(fg_, p_, ...) \
+    for (Pass *p_ = fg_pass((fg_), &(FgPassDesc){ __VA_ARGS__ }); p_; pass_end(p_), p_ = NULL)
 
 bool  fg_compile(Fg *fg);
 bool  fg_execute(Fg *fg, FgStats *out_stats);
@@ -186,70 +172,84 @@ void  fg_dump_plan(const Fg *fg, FILE *out);
 void  fg_dump_json(const Fg *fg, const char *path);
 void  fg_emit_c(const Fg *fg, const char *path);
 
-// ============================================================
-// Concise Attachment & Dependency Helpers
-// ============================================================
-
-static inline FgAttach fg_attach_clear(FgImage img, float r, float g, float b, float a) {
+// Attachments
+static inline FgAttach rt_clear(FgImage img, float r, float g, float b, float a) {
     return (FgAttach){ .image = img, .load = LOAD_CLEAR, .clear = { r, g, b, a } };
 }
-static inline FgAttach fg_attach_write(FgImage img) {
+static inline FgAttach rt_write(FgImage img) {
     return (FgAttach){ .image = img, .load = LOAD_DISCARD };
 }
-static inline FgAttach fg_attach_load(FgImage img) {
+static inline FgAttach rt_load(FgImage img) {
     return (FgAttach){ .image = img, .load = LOAD_KEEP };
 }
-static inline FgAttach fg_attach_msaa_resolve(FgImage msaa, FgImage resolve, float r, float g, float b, float a) {
+static inline FgAttach rt_msaa(FgImage msaa, FgImage resolve, float r, float g, float b, float a) {
     return (FgAttach){ .image = msaa, .resolve = resolve, .load = LOAD_CLEAR, .clear = { r, g, b, a } };
 }
-static inline FgAttach fg_attach_mip(FgImage img, uint32_t mip, Load load) {
+static inline FgAttach rt_msaa_dc(FgImage msaa, FgImage resolve) {
+    return (FgAttach){ .image = msaa, .resolve = resolve, .load = LOAD_DISCARD };
+}
+static inline FgAttach rt_mip(FgImage img, uint32_t mip, Load load) {
     return (FgAttach){ .image = img, .load = load, .mip = mip };
 }
-static inline FgAttach fg_attach_depth_clear(FgImage img, float depth) {
+static inline FgAttach depth_clear(FgImage img, float depth) {
     return (FgAttach){ .image = img, .load = LOAD_CLEAR, .clear = { depth, 0, 0, 0 } };
 }
-static inline FgAttach fg_attach_depth_read(FgImage img) {
+static inline FgAttach depth_load(FgImage img) {
+    return (FgAttach){ .image = img, .load = LOAD_KEEP };
+}
+static inline FgAttach depth_read(FgImage img) {
     return (FgAttach){ .image = img, .load = LOAD_KEEP, .read_only = true };
 }
 
-static inline FgImageUse fg_use_sampled(FgImage img) {
-    return (FgImageUse){ .image = img, .access = FG_READ_SAMPLED, .stages = STAGE_FRAGMENT };
+// Image uses (stages = 0 infers STAGE_COMPUTE for compute passes, VERTEX|FRAGMENT for graphics)
+static inline FgImageUse tex(FgImage img) {
+    return (FgImageUse){ .image = img, .access = FG_READ_SAMPLED };
 }
-static inline FgImageUse fg_use_sampled_mip(FgImage img, uint32_t mip, uint32_t mip_count) {
-    return (FgImageUse){ .image = img, .access = FG_READ_SAMPLED, .stages = STAGE_FRAGMENT, .mip = mip, .mip_count = mip_count };
+static inline FgImageUse tex_mip(FgImage img, uint32_t mip, uint32_t count) {
+    return (FgImageUse){ .image = img, .access = FG_READ_SAMPLED, .mip = mip, .mip_count = count };
 }
-static inline FgImageUse fg_use_sampled_stages(FgImage img, StageFlags stages) {
+static inline FgImageUse tex_stages(FgImage img, StageFlags stages) {
     return (FgImageUse){ .image = img, .access = FG_READ_SAMPLED, .stages = stages };
 }
-static inline FgImageUse fg_use_sampled_region(FgImage img) {
+static inline FgImageUse tex_region(FgImage img) {
     return (FgImageUse){ .image = img, .access = FG_READ_SAMPLED, .stages = STAGE_FRAGMENT, .by_region = true };
 }
-static inline FgImageUse fg_use_sampled_raw(Fg *fg, Image raw_ro_img) {
-    return fg_use_sampled(fg_import(fg, raw_ro_img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false));
+static inline FgImageUse img_r(FgImage img) {
+    return (FgImageUse){ .image = img, .access = FG_READ_STORAGE };
 }
-static inline FgImageUse fg_use_storage(FgImage img, FgAccess acc, StageFlags stages) {
+static inline FgImageUse img_w(FgImage img) {
+    return (FgImageUse){ .image = img, .access = FG_WRITE_STORAGE };
+}
+static inline FgImageUse img_rw(FgImage img) {
+    return (FgImageUse){ .image = img, .access = FG_RW_STORAGE };
+}
+static inline FgImageUse img_use(FgImage img, FgAccess acc, StageFlags stages) {
     return (FgImageUse){ .image = img, .access = acc, .stages = stages };
 }
-static inline FgImageUse fg_use_storage_write(FgImage img, StageFlags stages) {
-    return (FgImageUse){ .image = img, .access = FG_WRITE_STORAGE, .stages = stages };
-}
-static inline FgImageUse fg_use_storage_read(FgImage img, StageFlags stages) {
-    return (FgImageUse){ .image = img, .access = FG_READ_STORAGE, .stages = stages };
-}
-static inline FgImageUse fg_use_storage_rw(FgImage img, StageFlags stages) {
-    return (FgImageUse){ .image = img, .access = FG_RW_STORAGE, .stages = stages };
-}
-static inline FgImageUse fg_use_storage_mip(FgImage img, uint32_t mip, uint32_t count, FgAccess acc, StageFlags stages) {
+static inline FgImageUse img_mip_use(FgImage img, uint32_t mip, uint32_t count, FgAccess acc, StageFlags stages) {
     return (FgImageUse){ .image = img, .access = acc, .stages = stages, .mip = mip, .mip_count = count };
 }
-static inline FgBufferUse fg_use_uniform(FgBuffer buf, StageFlags stages) {
+
+// Buffer uses
+static inline FgBufferUse ubo(FgBuffer buf) {
+    return (FgBufferUse){ .buffer = buf, .access = FG_READ_UNIFORM };
+}
+static inline FgBufferUse ubo_stages(FgBuffer buf, StageFlags stages) {
     return (FgBufferUse){ .buffer = buf, .access = FG_READ_UNIFORM, .stages = stages };
 }
-static inline FgBufferUse fg_use_storage_buf(FgBuffer buf, FgAccess acc, StageFlags stages) {
+static inline FgBufferUse ssbo_r(FgBuffer buf) {
+    return (FgBufferUse){ .buffer = buf, .access = FG_READ_STORAGE };
+}
+static inline FgBufferUse ssbo_w(FgBuffer buf) {
+    return (FgBufferUse){ .buffer = buf, .access = FG_WRITE_STORAGE };
+}
+static inline FgBufferUse ssbo_rw(FgBuffer buf) {
+    return (FgBufferUse){ .buffer = buf, .access = FG_RW_STORAGE };
+}
+static inline FgBufferUse ssbo_use(FgBuffer buf, FgAccess acc, StageFlags stages) {
     return (FgBufferUse){ .buffer = buf, .access = acc, .stages = stages };
 }
-static inline FgBufferUse fg_use_indirect(FgBuffer buf) {
+static inline FgBufferUse indirect_buf(FgBuffer buf) {
     return (FgBufferUse){ .buffer = buf, .access = FG_READ_INDIRECT, .stages = STAGE_INDIRECT };
 }
 

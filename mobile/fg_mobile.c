@@ -471,8 +471,8 @@ void fg_begin(Fg *fg) {
     fg_begin_desc(fg, &(FgDesc){ .sched_mode = FG_SCHED_OPT });
 }
 
-FgImage fg_import_image(Fg *fg, Image img, VkImageLayout initial_layout,
-                        VkImageLayout final_layout, bool is_depth) {
+FgImage fg_import_ex(Fg *fg, Image img, VkImageLayout initial_layout,
+                     VkImageLayout final_layout, bool is_depth) {
     MU_ASSERT(fg && HANDLE_VALID(img));
     for (uint32_t i = 0; i < fg->image_count; ++i) {
         FgImageSlot *ex = &fg->images[i];
@@ -522,7 +522,18 @@ FgImage fg_import_image(Fg *fg, Image img, VkImageLayout initial_layout,
     return (FgImage){ idx + 1u };
 }
 
-FgImage fg_transient_image(Fg *fg, const ImageDesc *desc) {
+FgImage fg_import(Fg *fg, Image img) {
+    MU_ASSERT(fg && HANDLE_VALID(img));
+    bool is_depth = gpu_image_is_depth(fg->gpu, img);
+    VkImageLayout lay = VK_IMAGE_LAYOUT_UNDEFINED;
+    gpu_image_sync_state(fg->gpu, img, 0, &lay, NULL, NULL, NULL);
+    VkImageLayout final_l = (lay != VK_IMAGE_LAYOUT_UNDEFINED) ? lay
+                          : (is_depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                                      : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    return fg_import_ex(fg, img, lay, final_l, is_depth);
+}
+
+FgImage fg_transient(Fg *fg, const ImageDesc *desc) {
     MU_ASSERT(fg && desc);
     if (fg->image_count == fg->image_cap) {
         uint32_t nc = fg->image_cap * 2u;

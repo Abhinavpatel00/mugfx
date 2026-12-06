@@ -3637,6 +3637,11 @@ uint32_t gpu_image_layers(const Gpu *g, Image img)
     return l ? l : 1u;
 }
 
+bool gpu_image_is_depth(const Gpu *g, Image img)
+{
+    return (image_slot(g, img)->format.aspect & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
+}
+
 void gpu_image_sync_state(const Gpu *g, Image img, uint32_t mip, VkImageLayout *layout,
                           VkPipelineStageFlags2 *stages, VkAccessFlags2 *access, bool *written)
 {

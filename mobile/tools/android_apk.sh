@@ -255,6 +255,7 @@ fi
 echo "Built APK: $OUT_APK ($PACKAGE)"
 
 if [[ $DO_RUN -eq 1 ]]; then
+    adb shell "input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard" >/dev/null 2>&1 || true
     adb logcat -c
     adb uninstall "$PACKAGE" >/dev/null 2>&1 || true
     adb install "$OUT_APK"

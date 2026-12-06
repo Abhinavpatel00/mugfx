@@ -5853,6 +5853,11 @@ uint32_t gpu_image_layers(const Gpu *g, Image img) {
     const ImageSlot *s = &g->images[img.index];
     return s->generation == img.gen && s->layers ? s->layers : 1u;
 }
+bool gpu_image_is_depth(const Gpu *g, Image img) {
+    if (!g || !img.index || img.index >= IMAGE_CAPACITY) return false;
+    const ImageSlot *s = &g->images[img.index];
+    return s->image && s->generation == img.gen && depth_format(s->format);
+}
 void gpu_image_sync_state(const Gpu *g, Image img, uint32_t mip, VkImageLayout *layout,
                           VkPipelineStageFlags2 *stages, VkAccessFlags2 *access, bool *written) {
     if (!g || !img.index || img.index >= IMAGE_CAPACITY) return;

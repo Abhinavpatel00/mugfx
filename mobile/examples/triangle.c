@@ -92,14 +92,10 @@ int main(int argc, char **argv) {
         Image swap_img = frame_image(g);
 
         fg_begin(fg);
-        FgImage fg_swap = fg_import_swapchain(fg, swap_img);
-        Pass *p = fg_pass(fg, &(FgPassDesc){
-            .name   = "triangle",
-            .pipe   = tri_pipe,
-            .colors = { fg_attach_clear(fg_swap, 0.08f, 0.09f, 0.12f, 1.0f) },
-        });
-        draw(p, SPAN_NIL, 3, 1);
-        pass_end(p);
+        FG_PASS(fg, p, .name = "triangle", .pipe = tri_pipe,
+                .colors = { rt_clear(fg_swapchain(fg, swap_img), 0.08f, 0.09f, 0.12f, 1.0f) }) {
+            draw_n(p, 3);
+        }
         if (!fg_execute(fg, &last_stats)) {
             fprintf(stderr, "fg_execute failed\n");
             return 1;

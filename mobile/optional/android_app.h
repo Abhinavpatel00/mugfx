@@ -1,10 +1,8 @@
 #ifndef MUGFX_ANDROID_APP_H
 #define MUGFX_ANDROID_APP_H
 
-// Optional reusable NativeActivity lifecycle, surface/swapchain, touch input,
-// APK asset loading, and app-private cache path helper for Android vk_mobile +
-// fg_mobile applications. Compile optional/android_app.c (only on Android) or
-// package with tools/android_apk.sh.
+// Optional NativeActivity lifecycle, surface/swapchain, multi-touch input,
+// APK asset loader, and app-private path helper for vk_mobile + fg_mobile.
 
 #include "fg_mobile.h"
 
@@ -17,32 +15,31 @@
 #include <android_native_app_glue.h>
 #include <vulkan/vulkan_android.h>
 
-#define MUGFX_LOGI(tag, ...) __android_log_print(ANDROID_LOG_INFO,  (tag), __VA_ARGS__)
-#define MUGFX_LOGW(tag, ...) __android_log_print(ANDROID_LOG_WARN,  (tag), __VA_ARGS__)
-#define MUGFX_LOGE(tag, ...) __android_log_print(ANDROID_LOG_ERROR, (tag), __VA_ARGS__)
+#ifndef LOGI
+#define LOGI(tag, ...) __android_log_print(ANDROID_LOG_INFO,  (tag), __VA_ARGS__)
+#define LOGW(tag, ...) __android_log_print(ANDROID_LOG_WARN,  (tag), __VA_ARGS__)
+#define LOGE(tag, ...) __android_log_print(ANDROID_LOG_ERROR, (tag), __VA_ARGS__)
+#endif
 
-#define MUGFX_MAX_TOUCHES 8
+#define APP_MAX_TOUCHES 8
 
-typedef struct MugfxTouch {
+typedef struct TouchPoint {
     int32_t id;
     float   x, y;
     float   dx, dy;
-    bool    down;
-    bool    pressed;
-    bool    released;
-} MugfxTouch;
+    bool    down, pressed, released;
+} TouchPoint;
 
-typedef struct MugfxAndroidInput {
-    MugfxTouch touches[MUGFX_MAX_TOUCHES];
+typedef struct AppInput {
+    TouchPoint touches[APP_MAX_TOUCHES];
     uint32_t   touch_count;
     bool       back_pressed;
-} MugfxAndroidInput;
+} AppInput;
 
-typedef struct MugfxAndroidApp MugfxAndroidApp;
+typedef struct AndroidApp AndroidApp;
+typedef void (*AppHookFn)(AndroidApp *app);
 
-typedef void (*MugfxAndroidHookFn)(MugfxAndroidApp *ctx);
-
-struct MugfxAndroidApp {
+struct AndroidApp {
     struct android_app *native;
     Gpu                *gpu;
     Fg                 *fg;
@@ -51,41 +48,37 @@ struct MugfxAndroidApp {
 
     uint32_t            width, height;
     uint32_t            frames;
-    bool                ready;       // true when Vulkan device + surface are live
-    bool                focused;
-    bool                paused;
+    bool                ready, focused, paused;
 
-    MugfxAndroidInput   input;
+    AppInput            input;
     void               *user;
-    MugfxAndroidHookFn  on_gpu_ready;    // called once after first Gpu+Fg creation
-    MugfxAndroidHookFn  on_surface_lost; // called before gpu_suspend() on TERM_WINDOW/shutdown
-    MugfxAndroidHookFn  on_resize;       // called after gpu_resize()
+    AppHookFn           on_surface_lost; // optional before gpu_suspend()
+    AppHookFn           on_resize;       // optional after gpu_resize()
 };
 
-// Initialize lifecycle context and install appCmd / input handlers on native_app.
-// gpu_desc may be NULL (uses sensible defaults: vsync=true, async frames=true,
-// validation enabled if ENABLE_VALIDATION is defined).
-void mugfx_android_init(MugfxAndroidApp *ctx, struct android_app *native_app, const GpuDesc *gpu_desc);
+// Initialize lifecycle handlers and pump until the first Vulkan window + Gpu + Fg
+// are ready (returns false if activity is destroyed before opening a window).
+bool app_start(AndroidApp *app, struct android_app *native, const char *name);
+bool app_start_desc(AndroidApp *app, struct android_app *native, const GpuDesc *desc);
 
-// Poll pending Android looper events, update touch deltas, handle surface
-// creation/suspend/resize, and block cleanly while backgrounded without a window.
-// Returns false when Android requests activity shutdown (app->destroyRequested).
-bool mugfx_android_poll(MugfxAndroidApp *ctx);
+// Poll Android events, manage surface suspend/resume/resize, and block while
+// backgrounded without a window. Returns false when destroyRequested is set.
+bool app_poll(AndroidApp *app);
 
-// Tear down Fg, VkSurfaceKHR, and Gpu cleanly (call once after exiting loop).
-void mugfx_android_shutdown(MugfxAndroidApp *ctx);
+static inline bool app_begin(AndroidApp *app) {
+    return app->ready && frame_begin(app->gpu);
+}
+static inline void app_end(AndroidApp *app) {
+    frame_end(app->gpu);
+    ++app->frames;
+}
 
-// Load a binary asset (such as precompiled .spv under assets/) into a malloc'd
-// DataSpan. Free with mugfx_android_free_asset(). Returns SPAN_NIL on failure.
-DataSpan mugfx_android_load_asset(struct android_app *app, const char *rel_path);
-void     mugfx_android_free_asset(DataSpan asset);
+void app_quit(AndroidApp *app);
 
-// Convenience: load a SPIR-V shader asset directly into Gpu and free CPU bytes.
-ShaderId mugfx_android_load_shader_asset(Gpu *g, struct android_app *app, const char *rel_path, StageFlags stage);
-
-// Format an app-private filesystem path (<internalDataPath>/<filename>) safe for
-// mugfx_cache_file_load()/save(). Returns false if internalDataPath is unavailable.
-bool mugfx_android_internal_path(struct android_app *app, const char *filename, char *out, size_t out_cap);
+DataSpan app_asset(struct android_app *native, const char *rel_path);
+void     app_asset_free(DataSpan asset);
+ShaderId app_shader(Gpu *g, struct android_app *native, const char *rel_path, StageFlags stage);
+bool     app_data_path(struct android_app *native, const char *file, char *out, size_t out_cap);
 
 #endif // __ANDROID__
 #endif // MUGFX_ANDROID_APP_H

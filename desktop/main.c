@@ -256,105 +256,6 @@ typedef struct Batch {
 /* the next float in [0, 1] from a mu_pcg32 */
 #define ROLL(rng) ((float)mu_pcg32_next_u32(rng) * (1.0f / 4294967296.0f))
 
-typedef struct ToonPaperCtx {
-    ComputePush push;
-} ToonPaperCtx;
-
-typedef struct ToonPetalsCtx {
-    ComputePush push;
-    uint32_t    count;
-} ToonPetalsCtx;
-
-typedef struct ToonShadowCtx {
-    Pipe            pipe;
-    DrawState       state;
-    ScenePush       scene;
-    uint64_t        instance_address;
-    const Batch    *batches;
-    uint32_t        batch_count;
-    const Mesh     *meshes;
-    const uint32_t *shadow_first;
-    const uint32_t *shadow_count;
-} ToonShadowCtx;
-
-typedef struct ToonSceneCtx {
-    const Batch    *batches;
-    uint32_t        batch_count;
-    const Mesh     *meshes;
-    uint64_t        instance_address;
-    const uint32_t *scene_first;
-    const uint32_t *scene_count;
-    ScenePush       scene;
-    Range           petals;
-    uint32_t        petal_count;
-    Pipe            pipe_scene, pipe_petal, pipe_sky;
-    DrawState       state_petal, state_sky;
-    SkyPush         sky;
-} ToonSceneCtx;
-
-typedef struct ToonPostCtx {
-    Pipe      pipe;
-    DrawState state;
-    bool      use_state;
-    FramePush push;
-    uint32_t  samples_note;
-} ToonPostCtx;
-
-static void record_toon_paper(Pass *p, void *user) {
-    const ToonPaperCtx *c = (const ToonPaperCtx *)user;
-    dispatch(p, BYTE_SPAN(c->push), PAPER_SIZE / 8, PAPER_SIZE / 8, 1);
-}
-
-static void record_toon_petals(Pass *p, void *user) {
-    const ToonPetalsCtx *c = (const ToonPetalsCtx *)user;
-    pass_note(p, (PassNote){ .workgroup = { 64, 1, 1 } });
-    dispatch(p, BYTE_SPAN(c->push), (c->count + 63) / 64, 1, 1);
-}
-
-static void record_toon_shadow(Pass *p, void *user) {
-    ToonShadowCtx *c = (ToonShadowCtx *)user;
-    bind_pipe(p, c->pipe);
-    for (uint32_t b = 0; b < c->batch_count; ++b) {
-        c->state.cull          = c->batches[b].state.cull == CULL_NONE ? CULL_NONE : CULL_FRONT;
-        c->scene.instances     = c->instance_address + c->shadow_first[b] * sizeof(Instance);
-        c->scene.vertex_offset = (uint32_t)c->meshes[c->batches[b].mesh].vertices.offset;
-        c->scene.index_offset  = (uint32_t)c->meshes[c->batches[b].mesh].indices.offset;
-        set_state(p, c->state);
-        draw_indexed(p, BYTE_SPAN(c->scene), c->meshes[c->batches[b].mesh].index_count, c->shadow_count[b]);
-    }
-}
-
-static void record_toon_scene(Pass *p, void *user) {
-    ToonSceneCtx *c = (ToonSceneCtx *)user;
-    bind_pipe(p, c->pipe_scene);
-    pass_scope(p, "objects");
-    for (uint32_t b = 0; b < c->batch_count; ++b) {
-        c->scene.instances     = c->instance_address + c->scene_first[b] * sizeof(Instance);
-        c->scene.vertex_offset = (uint32_t)c->meshes[c->batches[b].mesh].vertices.offset;
-        c->scene.index_offset  = (uint32_t)c->meshes[c->batches[b].mesh].indices.offset;
-        set_state(p, c->batches[b].state);
-        draw_indexed(p, BYTE_SPAN(c->scene), c->meshes[c->batches[b].mesh].index_count, c->scene_count[b]);
-    }
-    pass_scope(p, "petals");
-    c->scene.vertex_offset = (uint32_t)c->petals.offset;
-    bind_pipe(p, c->pipe_petal);
-    set_state(p, c->state_petal);
-    draw(p, BYTE_SPAN(c->scene), 6, c->petal_count);
-
-    pass_scope(p, "sky");
-    bind_pipe(p, c->pipe_sky);
-    set_state(p, c->state_sky);
-    draw(p, BYTE_SPAN(c->sky), 3, 1);
-}
-
-static void record_toon_post(Pass *p, void *user) {
-    const ToonPostCtx *c = (const ToonPostCtx *)user;
-    bind_pipe(p, c->pipe);
-    if (c->use_state) set_state(p, c->state);
-    pass_note(p, (PassNote){ .samples = c->samples_note });
-    draw(p, BYTE_SPAN(c->push), 3, 1);
-}
-
 int main(int argc, char **argv)
 {
     /* meshes that should look cut, not moulded: every face gets its own normal */
@@ -841,13 +742,9 @@ int main(int argc, char **argv)
     memset(&compute, 0, sizeof compute);
     compute.storage_id = image_storage_id(g, paper);
     compute.size       = PAPER_SIZE;
-    ToonPaperCtx paper_ctx = { .push = compute };
-    FgImage fg_paper_init = fg_import_image(fg, paper, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false);
-    fg_add_pass(fg, &(FgPassDesc){
-        .name = "paper", .kind = PASS_COMPUTE, .pipe = pipe_paper,
-        .images = { { .image = fg_paper_init, .access = FG_WRITE_STORAGE, .stages = STAGE_COMPUTE } },
-        .image_count = 1, .record = record_toon_paper, .user = &paper_ctx
-    });
+    FgImage fg_paper_init = fg_import(fg, paper);
+    FG_PASS(fg, p, .name = "paper", .pipe = pipe_paper, .images = { img_w(fg_paper_init) })
+        dispatch_push(p, compute, PAPER_SIZE / 8, PAPER_SIZE / 8, 1);
     fg_execute(fg, NULL);
 
     /* ---- frames ------------------------------------------------------------ */
@@ -968,18 +865,18 @@ int main(int argc, char **argv)
 
         /* -- frame graph: petals -> shadow -> scene -> bloom -> composite -------- */
         fg_begin(fg);
-        FgBuffer fg_geom   = fg_import_buffer(fg, geometry.buffer, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0);
-        FgBuffer fg_petals = fg_import_buffer(fg, petals.buffer, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0);
-        FgImage  fg_shadow = fg_import_image(fg, shadow_map, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, true);
-        FgImage  fg_depth  = fg_import_image(fg, targets[TARGET_DEPTH], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, true);
-        FgImage  fg_col    = fg_import_image(fg, targets[TARGET_COLOR], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false);
-        FgImage  fg_aux    = fg_import_image(fg, targets[TARGET_AUX], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false);
-        FgImage  fg_ids    = fg_import_image(fg, targets[TARGET_IDS], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false);
-        FgImage  fg_bloom  = fg_import_image(fg, bloom, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false);
-        FgImage  fg_paper  = fg_import_image(fg, paper, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false);
+        FgBuffer fg_geom   = fg_buf(fg, geometry.buffer);
+        FgBuffer fg_petals = fg_buf(fg, petals.buffer);
+        FgImage  fg_shadow = fg_import(fg, shadow_map);
+        FgImage  fg_depth  = fg_import_ex(fg, targets[TARGET_DEPTH], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, true);
+        FgImage  fg_col    = fg_import(fg, targets[TARGET_COLOR]);
+        FgImage  fg_aux    = fg_import(fg, targets[TARGET_AUX]);
+        FgImage  fg_ids    = fg_import(fg, targets[TARGET_IDS]);
+        FgImage  fg_bloom  = fg_import(fg, bloom);
+        FgImage  fg_paper  = fg_import(fg, paper);
         FgImage  fg_sc[3], fg_sr[3];
         for (i = 0; i < 3; ++i) {
-            fg_sc[i] = (msaa > 1) ? fg_import_image(fg, scene_targets[i], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, false)
+            fg_sc[i] = (msaa > 1) ? fg_import_ex(fg, scene_targets[i], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, false)
                                   : (i == 0 ? fg_col : i == 1 ? fg_aux : fg_ids);
             fg_sr[i] = (msaa > 1) ? (i == 0 ? fg_col : i == 1 ? fg_aux : fg_ids) : FG_IMAGE_NIL;
         }
@@ -991,28 +888,26 @@ int main(int argc, char **argv)
         mu_vec4_make(compute.origin, 0.0f, 0.0f, 0.0f, dt);
         compute.petal_offset = (uint32_t)petals.offset;
         compute.petal_count  = PETAL_COUNT;
-        ToonPetalsCtx petals_ctx = { .push = compute, .count = PETAL_COUNT };
-        fg_add_pass(fg, &(FgPassDesc){
-            .name = "petals", .kind = PASS_COMPUTE, .pipe = pipe_petals,
-            .buffers = { { .buffer = fg_petals, .access = FG_RW_STORAGE, .stages = STAGE_COMPUTE } },
-            .buffer_count = 1, .record = record_toon_petals, .user = &petals_ctx
-        });
+        FG_PASS(fg, p, .name = "petals", .pipe = pipe_petals, .buffers = { ssbo_rw(fg_petals) }) {
+            pass_note(p, (PassNote){ .workgroup = { 64, 1, 1 } });
+            dispatch_push(p, compute, (PETAL_COUNT + 63) / 64, 1, 1);
+        }
 
         /* -- shadow: depth from the sun ------------------------------------------- */
-        ToonShadowCtx shadow_ctx = {
-            .pipe = pipe_shadow, .state = state_shadow, .scene = scene,
-            .instance_address = instance_address, .batches = batches, .batch_count = batch_count,
-            .meshes = meshes, .shadow_first = shadow_first, .shadow_count = shadow_count
-        };
-        fg_add_pass(fg, &(FgPassDesc){
-            .name = "shadow", .width = SHADOW_SIZE, .height = SHADOW_SIZE,
-            .depth = { .image = fg_shadow, .load = CLEAR, .clear = { 1.0f, 0, 0, 0 } },
-            .has_depth = true,
-            .buffers = { { .buffer = fg_geom, .access = FG_READ_STORAGE, .stages = STAGE_VERTEX } },
-            .buffer_count = 1, .record = record_toon_shadow, .user = &shadow_ctx
-        });
+        FG_PASS(fg, p, .name = "shadow", .width = SHADOW_SIZE, .height = SHADOW_SIZE,
+                .pipe = pipe_shadow, .depth = depth_clear(fg_shadow, 1.0f),
+                .buffers = { ssbo_use(fg_geom, FG_READ_STORAGE, STAGE_VERTEX) }) {
+            for (b = 0; b < batch_count; ++b) {
+                state_shadow.cull    = batches[b].state.cull == CULL_NONE ? CULL_NONE : CULL_FRONT;
+                scene.instances      = instance_address + shadow_first[b] * sizeof(Instance);
+                scene.vertex_offset  = (uint32_t)meshes[batches[b].mesh].vertices.offset;
+                scene.index_offset   = (uint32_t)meshes[batches[b].mesh].indices.offset;
+                set_state(p, state_shadow);
+                draw_idx_push(p, scene, meshes[batches[b].mesh].index_count, shadow_count[b]);
+            }
+        }
 
-        /* -- scene: three multisampled targets, resolved by the pass ----------------- */
+        /* -- scene: three multisampled targets, resolved by the pass -------------- */
         memset(&sky, 0, sizeof sky);
         mu_mat4_inverse(scene.view_proj, sky.inverse_view_proj);
         mu_vec4_copy(sky.camera, scene.camera);
@@ -1021,86 +916,68 @@ int main(int argc, char **argv)
         mu_vec4_make(sky.zenith, 0.115f, 0.33f, 0.62f, 0.0f);
         mu_vec4_make(sky.horizon, 0.93f, 0.66f, 0.48f, 0.0f);
         mu_vec4_make(sky.haze, 0.93f, 0.66f, 0.62f, -14.0f);
-        ToonSceneCtx scene_ctx = {
-            .batches = batches, .batch_count = batch_count, .meshes = meshes,
-            .instance_address = instance_address, .scene_first = scene_first, .scene_count = scene_count,
-            .scene = scene, .petals = petals, .petal_count = PETAL_COUNT,
-            .pipe_scene = pipe_scene, .pipe_petal = pipe_petal, .pipe_sky = pipe_sky,
-            .state_petal = state_petal, .state_sky = state_sky, .sky = sky
-        };
-        fg_add_pass(fg, &(FgPassDesc){
-            .name = "scene", .width = info.width, .height = info.height,
-            .colors = {
-                { .image = fg_sc[0], .load = DONT_CARE, .resolve = fg_sr[0] },
-                { .image = fg_sc[1], .load = DONT_CARE, .resolve = fg_sr[1] },
-                { .image = fg_sc[2], .load = DONT_CARE, .resolve = fg_sr[2] },
-            },
-            .color_count = 3,
-            .depth = { .image = fg_depth, .load = CLEAR, .clear = { 0.0f, 0, 0, 0 } },
-            .has_depth = true,
-            .images = { { .image = fg_shadow, .access = FG_READ_SAMPLED, .stages = STAGE_FRAGMENT } },
-            .image_count = 1,
-            .buffers = {
-                { .buffer = fg_geom,   .access = FG_READ_STORAGE, .stages = STAGE_VERTEX },
-                { .buffer = fg_petals, .access = FG_READ_STORAGE, .stages = STAGE_VERTEX },
-            },
-            .buffer_count = 2, .record = record_toon_scene, .user = &scene_ctx
-        });
+        FG_PASS(fg, p, .name = "scene", .pipe = pipe_scene,
+                .colors  = { rt_msaa_dc(fg_sc[0], fg_sr[0]), rt_msaa_dc(fg_sc[1], fg_sr[1]), rt_msaa_dc(fg_sc[2], fg_sr[2]) },
+                .depth   = depth_clear(fg_depth, 0.0f),
+                .images  = { tex(fg_shadow) },
+                .buffers = { ssbo_use(fg_geom, FG_READ_STORAGE, STAGE_VERTEX), ssbo_use(fg_petals, FG_READ_STORAGE, STAGE_VERTEX) }) {
+            pass_scope(p, "objects");
+            for (b = 0; b < batch_count; ++b) {
+                scene.instances     = instance_address + scene_first[b] * sizeof(Instance);
+                scene.vertex_offset = (uint32_t)meshes[batches[b].mesh].vertices.offset;
+                scene.index_offset  = (uint32_t)meshes[batches[b].mesh].indices.offset;
+                set_state(p, batches[b].state);
+                draw_idx_push(p, scene, meshes[batches[b].mesh].index_count, scene_count[b]);
+            }
+            pass_scope(p, "petals");
+            scene.vertex_offset = (uint32_t)petals.offset;
+            bind_pipe(p, pipe_petal);
+            set_state(p, state_petal);
+            draw_push(p, scene, 6, PETAL_COUNT);
 
-        /* -- bloom: down four levels, then back up adding each onto the next ------------ */
+            pass_scope(p, "sky");
+            bind_pipe(p, pipe_sky);
+            set_state(p, state_sky);
+            draw_push(p, sky, 3, 1);
+        }
+
+        /* -- bloom: down four levels, then back up adding each onto the next ------ */
         memset(&post, 0, sizeof post);
         post.linear_sampler  = sampler_id(g, linear);
         post.mirror_sampler  = sampler_id(g, mirror);
         post.bloom_threshold = 1.0f;
         post.paper[3]        = 0.5f;
-        ToonPostCtx bloom_down_ctx[BLOOM_LEVELS], bloom_up_ctx[BLOOM_LEVELS];
-        for (i = 0; i < bloom_levels; ++i)
-        {
+        for (i = 0; i < bloom_levels; ++i) {
             source         = i ? SUB_MIP(bloom, i - 1, 1) : SUB(targets[TARGET_COLOR]);
             source_width   = MU_MAX(info.width >> i, 1u);
             source_height  = MU_MAX(info.height >> i, 1u);
             post.texel[0]  = 1.0f / (float)source_width;
             post.texel[1]  = 1.0f / (float)source_height;
             post.color_map = image_sub_sampled_id(g, source);
-            bloom_down_ctx[i] = (ToonPostCtx){
-                .pipe = i ? pipe_down : pipe_prefilter, .push = post, .samples_note = 13
-            };
-            fg_add_pass(fg, &(FgPassDesc){
-                .name = i ? "bloom down" : "bloom prefilter",
-                .width = MU_MAX(info.width >> (i + 1), 1u), .height = MU_MAX(info.height >> (i + 1), 1u),
-                .colors = { { .image = fg_bloom, .mip = i, .load = DONT_CARE } },
-                .color_count = 1,
-                .images = { {
-                    .image = i ? fg_bloom : fg_col,
-                    .access = FG_READ_SAMPLED, .stages = STAGE_FRAGMENT,
-                    .mip = i ? i - 1u : 0u, .mip_count = 1u
-                } },
-                .image_count = 1, .record = record_toon_post, .user = &bloom_down_ctx[i]
-            });
+            FG_PASS(fg, p, .name = i ? "bloom down" : "bloom prefilter",
+                    .pipe   = i ? pipe_down : pipe_prefilter,
+                    .width  = MU_MAX(info.width >> (i + 1), 1u), .height = MU_MAX(info.height >> (i + 1), 1u),
+                    .colors = { rt_mip(fg_bloom, i, LOAD_DISCARD) },
+                    .images = { tex_mip(i ? fg_bloom : fg_col, i ? i - 1u : 0u, 1u) }) {
+                pass_note(p, (PassNote){ .samples = 13 });
+                draw_push(p, post, 3, 1);
+            }
         }
-        for (i = bloom_levels - 1; i > 0; --i)
-        {
+        for (i = bloom_levels - 1; i > 0; --i) {
             source         = SUB_MIP(bloom, i, 1);
             post.texel[0]  = 1.0f / (float)MU_MAX(info.width >> (i + 1), 1u);
             post.texel[1]  = 1.0f / (float)MU_MAX(info.height >> (i + 1), 1u);
             post.color_map = image_sub_sampled_id(g, source);
-            bloom_up_ctx[i] = (ToonPostCtx){
-                .pipe = pipe_up, .state = state_add, .use_state = true, .push = post, .samples_note = 9
-            };
-            fg_add_pass(fg, &(FgPassDesc){
-                .name = "bloom up",
-                .width = MU_MAX(info.width >> i, 1u), .height = MU_MAX(info.height >> i, 1u),
-                .colors = { { .image = fg_bloom, .mip = i - 1u, .load = LOAD } },
-                .color_count = 1,
-                .images = { {
-                    .image = fg_bloom, .access = FG_READ_SAMPLED, .stages = STAGE_FRAGMENT,
-                    .mip = i, .mip_count = 1u
-                } },
-                .image_count = 1, .record = record_toon_post, .user = &bloom_up_ctx[i]
-            });
+            FG_PASS(fg, p, .name = "bloom up", .pipe = pipe_up, .state = state_add,
+                    .width  = MU_MAX(info.width >> i, 1u), .height = MU_MAX(info.height >> i, 1u),
+                    .colors = { rt_mip(fg_bloom, i - 1u, LOAD_KEEP) },
+                    .images = { tex_mip(fg_bloom, i, 1u) }) {
+                pass_note(p, (PassNote){ .samples = 9 });
+                draw_push(p, post, 3, 1);
+            }
         }
 
-        /* -- composite: ink, bloom, tone, paper — into the frame, and into the shot when asked -- */
+        /* -- composite: ink, bloom, tone, paper ----------------------------------- */
         mu_vec4_make(post.texel, 1.0f / (float)info.width, 1.0f / (float)info.height, 1.0f / (float)info.width, 1.0f / (float)info.height);
         mu_vec4_make(post.ink, 0.045f, 0.030f, 0.085f, (float)ink_on);
         mu_vec4_make(post.edges, MU_MAX((float)info.height / 720.0f, 1.0f), 0.045f, 0.16f, 0.06f);
@@ -1114,27 +991,16 @@ int main(int argc, char **argv)
         outputs[0]     = frame_image(g);
         outputs[1]     = targets[TARGET_SHOT];
         output_count   = 1 + capture;
-        ToonPostCtx comp_ctx[2];
-        for (i = 0; i < output_count; ++i)
-        {
-            FgImage fg_out = fg_import_image(fg, outputs[i], VK_IMAGE_LAYOUT_UNDEFINED,
-                                             i == 0 ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                             false);
-            comp_ctx[i] = (ToonPostCtx){ .pipe = pipe_composite, .push = post, .samples_note = 13 };
-            fg_add_pass(fg, &(FgPassDesc){
-                .name = "composite", .width = info.width, .height = info.height,
-                .colors = { { .image = fg_out, .load = DONT_CARE } },
-                .color_count = 1,
-                .images = {
-                    { .image = fg_col,   .access = FG_READ_SAMPLED, .stages = STAGE_FRAGMENT },
-                    { .image = fg_aux,   .access = FG_READ_SAMPLED, .stages = STAGE_FRAGMENT },
-                    { .image = fg_ids,   .access = FG_READ_SAMPLED, .stages = STAGE_FRAGMENT },
-                    { .image = fg_bloom, .access = FG_READ_SAMPLED, .stages = STAGE_FRAGMENT },
-                    { .image = fg_paper, .access = FG_READ_SAMPLED, .stages = STAGE_FRAGMENT },
-                },
-                .image_count = 5, .record = record_toon_post, .user = &comp_ctx[i],
-                .has_side_effects = true
-            });
+        for (i = 0; i < output_count; ++i) {
+            FgImage fg_out = (i == 0) ? fg_swapchain(fg, outputs[0])
+                                      : fg_import_ex(fg, outputs[1], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, false);
+            FG_PASS(fg, p, .name = "composite", .pipe = pipe_composite,
+                    .colors = { rt_write(fg_out) },
+                    .images = { tex(fg_col), tex(fg_aux), tex(fg_ids), tex(fg_bloom), tex(fg_paper) },
+                    .has_side_effects = true) {
+                pass_note(p, (PassNote){ .samples = 13 });
+                draw_push(p, post, 3, 1);
+            }
         }
         fg_execute(fg, NULL);
         frame_end(g);

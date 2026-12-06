@@ -117,7 +117,7 @@ int main(int argc, char **argv) {
     Sampler sampler=sampler_nearest_clamp(g); Buffer audio=buffer_host(g,16);
     assert(HANDLE_VALID(scene)&&HANDLE_VALID(out)&&HANDLE_VALID(sampler)&&HANDLE_VALID(audio));
     float tint[4]={1.0f,0.5f,0.25f,1.0f};
-    Upload *u=begin_upload(g); assert(u); upload_buffer(u,RANGE_AT(audio,0,16),tint); end_upload(u);
+    Upload *u=upload_begin(g); assert(u); upload_buffer(u, RANGE_AT(audio, (DataSpan){ 0,16, (uint32_t)(RANGE_AT(audio).size }),tint); upload_end(g, u);
     for (unsigned i=0;i<10;++i) pulse_pair(g,scene_pipe,comp_pipe,scene,out,sampler,RANGE_AT(audio,0,16));
     reset(); active=1; uint64_t wall=now(CLOCK_MONOTONIC), cpu=now(CLOCK_THREAD_CPUTIME_ID);
     for (unsigned i=0;i<count;++i) pulse_pair(g,scene_pipe,comp_pipe,scene,out,sampler,RANGE_AT(audio,0,16));

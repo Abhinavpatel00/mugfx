@@ -52,8 +52,8 @@ int main(int argc, char **argv) {
     uint16_t indices[3]={0,1,2}; VkDrawIndexedIndirectCommand args[2]={{3,1,0,0,0},{3,1,0,0,0}};
     uint32_t two=2, frag_zero[64]={0};
     uint32_t zero[16]={0}; unsigned char pixels[64]; for (unsigned i=0;i<64;i++) pixels[i]=(unsigned char)(i*3);
-    Upload *u=begin_upload(g); assert(u); upload_buffer(u,r,zero); upload_buffer(u,fr,frag_zero); upload_buffer(u,index,indices);
-    upload_buffer(u,draws,args); upload_buffer(u,count,&two); upload_image(u,SUB(in),pixels,sizeof pixels); end_upload(u);
+    Upload *u=upload_begin(g); assert(u); upload_buffer(u, r, (DataSpan){ zero, (uint32_t)(r).size }); upload_buffer(u, fr, (DataSpan){ frag_zero, (uint32_t)(fr).size }); upload_buffer(u, index, (DataSpan){ indices, (uint32_t)(index).size });
+    upload_buffer(u, draws, (DataSpan){ args, (uint32_t)(draws).size }); upload_buffer(u, count, (DataSpan){ &two, (uint32_t)(count).size }); upload_image(u, SUB(in), (DataSpan){ pixels, sizeof pixels }); upload_end(g, u);
     unsigned before=idle_calls, before_fences=fence_waits; Buffer old[FRAMES_IN_FLIGHT]={0};
     for (unsigned i=0;i<60;i++) {
         if (!frame_begin(g)) { fprintf(stderr,"begin %u: %s\n",i,gpu_error(g)); return 2; }
@@ -104,7 +104,7 @@ int main(int argc, char **argv) {
     assert(frame_begin(g));
     PassDesc extra={.kind=PASS_COMPUTE,.pipe=cp,.buffer_count=1,.buffers={use_storage_buffer(r,ACC_RW,STAGE_COMPUTE)}};
     Pass *pending=begin_pass(g,&extra); assert(pending); bind_storage_buffer(pending,r); dispatch(pending,SPAN_NIL,16,1,1); end_pass(pending);
-    u=begin_upload(g); assert(u); end_upload(u); // idle and retire in the middle of an active frame
+    u=upload_begin(g); assert(u); upload_end(g, u); // idle and retire in the middle of an active frame
     pending=begin_pass(g,&extra); assert(pending); bind_storage_buffer(pending,r); dispatch(pending,SPAN_NIL,16,1,1); end_pass(pending);
     frame_end(g);
     // Suspend with an acquired frame and a submitted pass; resume must not

@@ -21,6 +21,7 @@
 #include "external/spirv-reflect/spirv_reflect.h"
 #endif
 #ifdef __ANDROID__
+#include <android/asset_manager.h>
 #include <android/log.h>
 #endif
 #ifdef __ANDROID__
@@ -1017,6 +1018,8 @@ Gpu *gpu_create(const GpuDesc *desc) {
     info->multi_draw_indirect = enabled.multiDrawIndirect;
     info->shader_float16 = enabled12.shaderFloat16;
     info->descriptor_indexing = g->bindless;
+    info->texture_etc2 = g->texture_etc2;
+    info->texture_astc = g->texture_astc;
     for (uint32_t i = 0; i < g->memory_properties.memoryHeapCount; ++i)
         if (g->memory_properties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
             info->device_memory += g->memory_properties.memoryHeaps[i].size;
@@ -1810,7 +1813,7 @@ bool upload_ticket_release(Gpu *g, UploadTicket ticket) {
     uint32_t generation = s->generation + 1u; if (!generation) generation = 1;
     *s = (UploadTicketSlot){.generation = generation}; return true;
 }
-Upload *begin_upload(Gpu *g) {
+Upload *upload_begin(Gpu *g) {
     if (!g || g->upload_open || g->active_pass) { fail(g, "upload or pass already open"); return NULL; }
     if (!wait_and_retire(g)) return NULL;
     host_arena_reset_to(&g->frame_arena, 0);
@@ -1818,9 +1821,9 @@ Upload *begin_upload(Gpu *g) {
     if (!u) { fail(g, "out of memory"); return NULL; }
     u->gpu = g; g->upload_open = true; return u;
 }
-void end_upload(Upload *u) {
-    if (!u) return;
-    Gpu *g = u->gpu;
+void upload_end(Gpu *g, Upload *u) {
+    if (!u) { (void)g; return; }
+    g = u->gpu;
     VkMappedMemoryRange ranges[64];
     uint32_t range_count = 0;
     VkDeviceSize atom = g->properties.limits.nonCoherentAtomSize ? g->properties.limits.nonCoherentAtomSize : 1u;
@@ -1848,13 +1851,17 @@ void end_upload(Upload *u) {
     g->upload_open = false;
     host_arena_reset_to(&g->frame_arena, 0);
 }
-void upload_buffer(Upload *u, Range dst, const void *data) {
+void upload_buffer(Upload *u, Range dst, DataSpan src) {
     if (!u) return;
     Gpu *g = u->gpu; BufferSlot *s;
-    if (!data || !range_slot(g, dst, &s)) { if (!data) fail(g, "null upload data"); return; }
-    memcpy((char *)s->mapped + (size_t)dst.offset, data, (size_t)dst.size);
+    if (!src.data || !range_slot(g, dst, &s) || src.size > dst.size) {
+        if (!src.data) fail(g, "null upload data");
+        else if (src.size > dst.size) fail(g, "buffer upload exceeds destination range");
+        return;
+    }
+    memcpy((char *)s->mapped + (size_t)dst.offset, src.data, (size_t)src.size);
     if (!s->coherent) {
-        uint64_t hi = dst.offset + dst.size;
+        uint64_t hi = dst.offset + src.size;
         if (!s->flush_pending) { s->flush_lo = dst.offset; s->flush_hi = hi; s->flush_pending = true; }
         else { if (dst.offset < s->flush_lo) s->flush_lo = dst.offset; if (hi > s->flush_hi) s->flush_hi = hi; }
     }
@@ -2711,6 +2718,13 @@ static VkFormat image_format(Format f) {
     };
     return f > FMT_NONE && f < FMT_COUNT ? formats[f] : VK_FORMAT_UNDEFINED;
 }
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_PNG
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#include "../desktop/external/stb_image.h"
+#pragma GCC diagnostic pop
+
 static bool depth_format(Format f) { return f == FMT_D16_UNORM || f == FMT_D24S8 || f == FMT_D32F; }
 Image image_create(Gpu *g, const ImageDesc *desc) {
     if (!g || !desc) { fail(g, "image_create: missing description"); return IMAGE_NIL; }
@@ -3123,8 +3137,8 @@ int main(void) {
     assert(HANDLE_VALID(staging.buffer));
     for (unsigned i = 0; i < 1000; ++i) {
         uint32_t values[4] = {i, i + 1, i + 2, i + 3};
-        Upload *u = begin_upload(g); assert(u);
-        upload_buffer(u, staging, values); end_upload(u);
+        Upload *u = upload_begin(g); assert(u);
+        upload_buffer(u, staging, (DataSpan){ values, (uint32_t)sizeof values }); upload_end(g, u);
         Readback *r = readback_buffer_sync(g, staging); assert(r);
         DataSpan bytes = readback_data(g, r);
         assert(bytes.size == sizeof values && !memcmp(bytes.data, values, sizeof values));
@@ -3139,11 +3153,11 @@ int main(void) {
     ImageSub mip0 = SUB_MIP(texture, 0, 1), mip1 = SUB_MIP(texture, 1, 1);
     ImageSub layer1 = { .image = texture, .mip_count = 1, .layer = 1, .layer_count = 1 };
     assert(!readback_image_sync(g, mip0)); // uninitialized subresource
-    Upload *u = begin_upload(g); assert(u);
-    upload_image(u, mip0, pixels, sizeof pixels);
-    upload_image(u, mip1, small, sizeof small);
+    Upload *u = upload_begin(g); assert(u);
+    upload_image(u, mip0, (DataSpan){ pixels, sizeof pixels });
+    upload_image(u, mip1, (DataSpan){ small, sizeof small });
     copy_image(u, mip0, layer1);
-    end_upload(u);
+    upload_end(g, u);
     Readback *ir0 = readback_image_sync(g, mip0), *ir1 = readback_image_sync(g, mip1), *ir2 = readback_image_sync(g, layer1);
     assert(ir0 && ir1 && ir2);
     assert(readback_data(g, ir0).size == sizeof pixels && !memcmp(readback_data(g, ir0).data, pixels, sizeof pixels));
@@ -3155,8 +3169,8 @@ int main(void) {
     Image mipped = image_create(g, &(ImageDesc){ .width = 4, .height = 4, .mips = 3,
         .format = FMT_RGBA8_UNORM, .usage = IMG_SAMPLED | IMG_XFER_SRC | IMG_XFER_DST, .samples = SC_1 });
     assert(HANDLE_VALID(mipped));
-    u = begin_upload(g); assert(u); upload_image(u, SUB(mipped), solid, sizeof solid);
-    generate_mips(u, mipped); end_upload(u);
+    u = upload_begin(g); assert(u); upload_image(u, SUB(mipped), (DataSpan){ solid, sizeof solid });
+    generate_mips(u, mipped); upload_end(g, u);
     Readback *last_mip = readback_image_sync(g, SUB_MIP(mipped, 2, 1));
     assert(last_mip && readback_data(g, last_mip).size == 4);
     assert(!memcmp(readback_data(g, last_mip).data, solid, 4));
@@ -3165,8 +3179,8 @@ int main(void) {
         .format = FMT_RGBA8_UNORM, .usage = IMG_SAMPLED | IMG_XFER_SRC | IMG_XFER_DST });
     assert(HANDLE_VALID(volume));
     unsigned char voxels[256]; memset(voxels, 42, sizeof voxels);
-    u = begin_upload(g); assert(u); upload_image(u, SUB(volume), voxels, sizeof voxels);
-    generate_mips(u, volume); end_upload(u);
+    u = upload_begin(g); assert(u); upload_image(u, SUB(volume), (DataSpan){ voxels, sizeof voxels });
+    generate_mips(u, volume); upload_end(g, u);
     Readback *volume_read = readback_image_sync(g, SUB_MIP(volume, 2, 1));
     assert(volume_read && readback_data(g, volume_read).size == 4 &&
         !memcmp(readback_data(g, volume_read).data, voxels, 4));
@@ -3175,7 +3189,7 @@ int main(void) {
         .usage = IMG_SAMPLED | IMG_XFER_SRC | IMG_XFER_DST });
     assert(HANDLE_VALID(depth_image));
     float depth_values[16]; for (unsigned i = 0; i < 16; ++i) depth_values[i] = .25f;
-    u = begin_upload(g); assert(u); upload_image(u, SUB(depth_image), depth_values, sizeof depth_values); end_upload(u);
+    u = upload_begin(g); assert(u); upload_image(u, SUB(depth_image), (DataSpan){ depth_values, sizeof depth_values }); upload_end(g, u);
     Readback *depth_read = readback_image_sync(g, SUB(depth_image));
     assert(depth_read && readback_data(g, depth_read).size == sizeof depth_values &&
         !memcmp(readback_data(g, depth_read).data, depth_values, sizeof depth_values));
@@ -3239,7 +3253,7 @@ int main(void) {
     Buffer storage = buffer_host(g, (uint64_t)alignment + 64); assert(HANDLE_VALID(storage));
     Range left = RANGE_AT(storage, 0, 64), right = RANGE_AT(storage, alignment, 64);
     uint32_t zeroes[16] = {0};
-    u = begin_upload(g); assert(u); upload_buffer(u, left, zeroes); upload_buffer(u, right, zeroes); end_upload(u);
+    u = upload_begin(g); assert(u); upload_buffer(u, left, (DataSpan){ zeroes, (uint32_t)sizeof zeroes }); upload_buffer(u, right, (DataSpan){ zeroes, (uint32_t)sizeof zeroes }); upload_end(g, u);
     ShaderId storage_shader = shader_load_path(g, VK_MOBILE_TEST_FIXED_BUFFER_COMP, STAGE_COMPUTE); assert(storage_shader);
     Pipe storage_pipe = pipe_compute(g, storage_shader); assert(HANDLE_VALID(storage_pipe));
     PassDesc storage_desc = {.kind = PASS_COMPUTE, .pipe = storage_pipe, .buffer_count = 2,
@@ -3266,7 +3280,7 @@ int main(void) {
         image_create(g, &(ImageDesc){.width = 4, .height = 4, .format = FMT_RGBA8_UNORM, .usage = IMG_STORAGE | IMG_XFER_SRC}),
         image_create(g, &(ImageDesc){.width = 4, .height = 4, .format = FMT_RGBA8_UNORM, .usage = IMG_STORAGE | IMG_XFER_SRC})};
     assert(HANDLE_VALID(input) && HANDLE_VALID(outputs[0]) && HANDLE_VALID(outputs[1]));
-    u = begin_upload(g); assert(u); upload_image(u, SUB(input), pixels, sizeof pixels); end_upload(u);
+    u = upload_begin(g); assert(u); upload_image(u, SUB(input), (DataSpan){ pixels, sizeof pixels }); upload_end(g, u);
     Sampler point = sampler_nearest_clamp(g); assert(HANDLE_VALID(point));
     ShaderId image_shader = shader_load_path(g, VK_MOBILE_TEST_FIXED_IMAGE_COMP, STAGE_COMPUTE); assert(image_shader);
     Pipe image_pipe = pipe_compute(g, image_shader); assert(HANDLE_VALID(image_pipe));
@@ -3302,7 +3316,7 @@ int main(void) {
         assert(HANDLE_VALID(mv_image));
         uint8_t green[8 * 8 * 4];
         for (uint32_t i = 0; i < 64; ++i) { green[i*4] = 0; green[i*4+1] = 255; green[i*4+2] = 0; green[i*4+3] = 255; }
-        u = begin_upload(g); assert(u); upload_image(u, SUB_LAYERS(mv_image, 1, 1), green, sizeof green); end_upload(u);
+        u = upload_begin(g); assert(u); upload_image(u, SUB_LAYERS(mv_image, 1, 1), (DataSpan){ green, sizeof green }); upload_end(g, u);
         Attach attachment = attach_clear(mv_image, 0, 0, 0, 1); attachment.image = SUB_LAYERS(mv_image, 0, 3);
         PassDesc mv_desc = {.kind = PASS_GRAPHICS, .pipe = mv_pipe, .state = mv_state, .view_mask = 5,
             .width = 8, .height = 8, .color_count = 1, .colors = {attachment}};
@@ -3512,18 +3526,18 @@ static bool transfer_write_image(Gpu *g, ImageSub dst, const void *data, uint64_
         VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, true };
     return true;
 }
-void upload_image(Upload *u, ImageSub dst, const void *data, uint64_t size) {
-    if (u) (void)transfer_write_image(u->gpu, dst, data, size);
+void upload_image(Upload *u, ImageSub dst, DataSpan src) {
+    if (u) (void)transfer_write_image(u->gpu, dst, src.data, src.size);
 }
 Image image_from_bytes(Gpu *g, uint32_t w, uint32_t h, Format format, const void *data, uint64_t size) {
     if (!g || g->active_pass || g->upload_open) { fail(g, "image creation inside an active scope"); return IMAGE_NIL; }
     Image img = image_create(g, &(ImageDesc){ .width = w, .height = h, .format = format,
         .usage = IMG_SAMPLED | IMG_XFER_SRC | IMG_XFER_DST, .samples = SC_1 });
     if (!HANDLE_VALID(img)) return IMAGE_NIL;
-    Upload *u = begin_upload(g);
+    Upload *u = upload_begin(g);
     if (!u) { image_destroy(g, img); return IMAGE_NIL; }
     bool ok = transfer_write_image(g, SUB(img), data, size);
-    end_upload(u);
+    upload_end(g, u);
     if (!ok) { image_destroy(g, img); return IMAGE_NIL; }
     return img;
 }
@@ -6883,4 +6897,176 @@ bool gpu_cmd_end_and_submit(Gpu *g, GpuCmd *cmd) {
     HostArena arena = cmd->arena;
     host_arena_destroy(&arena);
     return ok;
+}
+
+// ============================================================
+// ASSET / FILE / TEXTURE LOADING
+// ============================================================
+
+#ifdef __ANDROID__
+static AAssetManager *g_asset_mgr = NULL;
+void assets_set_android_manager(void *mgr) { g_asset_mgr = (AAssetManager *)mgr; }
+
+uint8_t *load_file_bytes(const char *path, size_t *out_sz) {
+    if (g_asset_mgr) {
+        AAsset *a = AAssetManager_open(g_asset_mgr, path, AASSET_MODE_BUFFER);
+        if (a) {
+            off_t len = AAsset_getLength(a);
+            uint8_t *buf = (uint8_t *)malloc((size_t)len + 1u);
+            if (buf) {
+                AAsset_read(a, buf, (size_t)len);
+                buf[len] = '\0';
+                *out_sz = (size_t)len;
+            }
+            AAsset_close(a);
+            if (buf) return buf;
+        }
+    }
+    return NULL;
+}
+#else
+void assets_set_android_manager(void *mgr) { (void)mgr; }
+
+uint8_t *load_file_bytes(const char *path, size_t *out_sz) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz <= 0) { fclose(f); return NULL; }
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz + 1u);
+    if (buf) {
+        size_t n = fread(buf, 1, (size_t)sz, f);
+        buf[n] = '\0';
+        *out_sz = n;
+    }
+    fclose(f);
+    return buf;
+}
+#endif
+
+Format ktx2_to_format(uint32_t vk_fmt) {
+    switch (vk_fmt) {
+        case 157u: return FMT_ASTC_4x4_UNORM;   /* VK_FORMAT_ASTC_4x4_UNORM_BLOCK */
+        case 158u: return FMT_ASTC_4x4_SRGB;    /* VK_FORMAT_ASTC_4x4_SRGB_BLOCK */
+        case 159u: return FMT_ASTC_5x5_UNORM;   /* VK_FORMAT_ASTC_5x5_UNORM_BLOCK */
+        case 161u: return FMT_ASTC_6x6_UNORM;   /* VK_FORMAT_ASTC_6x6_UNORM_BLOCK */
+        case 165u: return FMT_ASTC_8x8_UNORM;   /* VK_FORMAT_ASTC_8x8_UNORM_BLOCK */
+        case 151u: return FMT_ETC2_RGBA8_UNORM; /* VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK */
+        default:   return FMT_NONE;
+    }
+}
+
+bool try_upload_ktx2(Gpu *g, const char *path, Image *out_img,
+                     uint32_t *out_w, uint32_t *out_h, uint32_t *out_mips) {
+    static const uint8_t KTX2_MAGIC[12] = { 0xAB, 'K', 'T', 'X', ' ', '2', '0', 0xBB, '\r', '\n', 0x1A, '\n' };
+    size_t sz = 0;
+    uint8_t *bytes = load_file_bytes(path, &sz);
+    if (!bytes) return false;
+    if (sz < 104u || memcmp(bytes, KTX2_MAGIC, 12u) != 0) {
+        free(bytes);
+        return false;
+    }
+
+    uint32_t vk_fmt = 0, w = 0, h = 0, levels = 0, supercomp = 0;
+    memcpy(&vk_fmt,    bytes + 12u, 4u);
+    memcpy(&w,         bytes + 20u, 4u);
+    memcpy(&h,         bytes + 24u, 4u);
+    memcpy(&levels,    bytes + 36u, 4u);
+    memcpy(&supercomp, bytes + 40u, 4u);
+    if (levels == 0u) levels = 1u;
+
+    Format fmt = ktx2_to_format(vk_fmt);
+    GpuInfo gi = gpu_info(g);
+    bool is_astc = (fmt >= FMT_ASTC_4x4_UNORM && fmt <= FMT_ASTC_8x8_SRGB);
+    bool is_etc2 = (fmt >= FMT_ETC2_RGB8_UNORM && fmt <= FMT_EAC_RG11_UNORM);
+    if (supercomp != 0u || fmt == FMT_NONE || (is_astc && !gi.texture_astc) || (is_etc2 && !gi.texture_etc2) ||
+        sz < 80u + (size_t)levels * 24u) {
+        free(bytes);
+        return false;
+    }
+
+    Image img = image_create(g, &(ImageDesc){
+        .name   = path,
+        .width  = w,
+        .height = h,
+        .mips   = levels,
+        .format = fmt,
+        .usage  = IMG_SAMPLED | IMG_XFER_DST,
+    });
+    if (!HANDLE_VALID(img)) {
+        free(bytes);
+        return false;
+    }
+
+    Upload *u = upload_begin(g);
+    if (!u) {
+        image_destroy(g, img);
+        free(bytes);
+        return false;
+    }
+    for (uint32_t lv = 0; lv < levels; lv++) {
+        uint64_t byte_off = 0, byte_len = 0;
+        memcpy(&byte_off, bytes + 80u + lv * 24u, 8u);
+        memcpy(&byte_len, bytes + 88u + lv * 24u, 8u);
+        if (byte_off + byte_len <= sz) {
+            upload_image(u, SUB_MIP(img, (uint16_t)lv, 1u), (DataSpan){ bytes + byte_off, (uint32_t)byte_len });
+        }
+    }
+    upload_end(g, u);
+    free(bytes);
+    *out_img = img;
+    if (out_w) *out_w = w;
+    if (out_h) *out_h = h;
+    if (out_mips) *out_mips = levels;
+    return true;
+}
+
+Image upload_png_format(Gpu *g, const char *path, Format fmt, uint32_t *out_w, uint32_t *out_h) {
+    size_t sz = 0;
+    uint8_t *bytes = load_file_bytes(path, &sz);
+    int w = 0, h = 0, ch = 0;
+    uint8_t *px = bytes ? stbi_load_from_memory(bytes, (int)sz, &w, &h, &ch, 4) : NULL;
+    free(bytes);
+    if (!px || w <= 0 || h <= 0) {
+        if (px) stbi_image_free(px);
+        fail(g, "upload_png: failed to load '%s'", path ? path : "(null)");
+        return IMAGE_NIL;
+    }
+    Image img = image_create(g, &(ImageDesc){
+        .name   = path,
+        .width  = (uint32_t)w,
+        .height = (uint32_t)h,
+        .format = fmt,
+        .usage  = IMG_SAMPLED | IMG_XFER_DST,
+    });
+    if (!HANDLE_VALID(img)) {
+        stbi_image_free(px);
+        return IMAGE_NIL;
+    }
+    Upload *u = upload_begin(g);
+    if (!u) {
+        image_destroy(g, img);
+        stbi_image_free(px);
+        return IMAGE_NIL;
+    }
+    upload_image(u, SUB(img), (DataSpan){ px, (uint32_t)(w * h * 4) });
+    upload_end(g, u);
+    stbi_image_free(px);
+    if (out_w) *out_w = (uint32_t)w;
+    if (out_h) *out_h = (uint32_t)h;
+    return img;
+}
+
+Image upload_png(Gpu *g, const char *path, uint32_t *out_w, uint32_t *out_h) {
+    return upload_png_format(g, path, FMT_RGBA8_UNORM, out_w, out_h);
+}
+
+Image upload_texture(Gpu *g, const char *ktx_path, const char *png_path,
+                     uint32_t *out_w, uint32_t *out_h, uint32_t *out_mips) {
+    Image ktx_img = IMAGE_NIL;
+    if (ktx_path && try_upload_ktx2(g, ktx_path, &ktx_img, out_w, out_h, out_mips))
+        return ktx_img;
+    if (out_mips) *out_mips = 1u;
+    return upload_png(g, png_path, out_w, out_h);
 }

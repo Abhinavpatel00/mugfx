@@ -12,7 +12,7 @@ int main(int argc, char **argv) {
     assert(HANDLE_VALID(b));
     Range all = RANGE_AT(b, 0, 64), args = RANGE_AT(b, 0, 12);
     uint32_t zero[16] = {0};
-    Upload *u = begin_upload(g); assert(u); upload_buffer(u, all, zero); end_upload(u);
+    Upload *u = upload_begin(g); assert(u); upload_buffer(u, all, (DataSpan){ zero, (uint32_t)(all).size }); upload_end(g, u);
     ShaderId shader = shader_load_path(g, argv[1], STAGE_COMPUTE); assert(shader);
     Pipe pipe = pipe_compute(g, shader); assert(HANDLE_VALID(pipe));
     PassDesc d = {.kind = PASS_COMPUTE, .pipe = pipe, .buffer_count = 2,

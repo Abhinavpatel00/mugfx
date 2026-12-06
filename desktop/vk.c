@@ -85,6 +85,13 @@
 #define VOLK_IMPLEMENTATION
 #include "external/volk/volk.h"
 
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_PNG
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#include "external/stb_image.h"
+#pragma GCC diagnostic pop
+
 #define MU_ESCAPE
 #include "vk.h"
 
@@ -132,31 +139,47 @@ enum {
 typedef struct FormatInfo {
     VkFormat           vk;
     VkImageAspectFlags aspect;
-    uint32_t           bytes;   /* per texel */
+    uint32_t           bytes;   /* per texel or compressed block */
     uint32_t           integer; /* cannot blend, resolves by sample zero */
+    uint8_t            block_w; /* 0 or 1 for uncompressed */
+    uint8_t            block_h;
 } FormatInfo;
 
 static const FormatInfo FORMAT_TABLE[FMT_COUNT] = {
-    [FMT_NONE]          = { VK_FORMAT_UNDEFINED, 0, 0, 0 },
-    [FMT_RGBA8_UNORM]   = { VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, 4, 0 },
-    [FMT_RGBA8_SRGB]    = { VK_FORMAT_R8G8B8A8_SRGB, VK_IMAGE_ASPECT_COLOR_BIT, 4, 0 },
-    [FMT_BGRA8_UNORM]   = { VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, 4, 0 },
-    [FMT_BGRA8_SRGB]    = { VK_FORMAT_B8G8R8A8_SRGB, VK_IMAGE_ASPECT_COLOR_BIT, 4, 0 },
-    [FMT_RGBA16F]       = { VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, 8, 0 },
-    [FMT_RGBA32F]       = { VK_FORMAT_R32G32B32A32_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, 16, 0 },
-    [FMT_RG16F]         = { VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, 4, 0 },
-    [FMT_RG8_UNORM]     = { VK_FORMAT_R8G8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, 2, 0 },
-    [FMT_R32F]          = { VK_FORMAT_R32_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, 4, 0 },
-    [FMT_R16F]          = { VK_FORMAT_R16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, 2, 0 },
-    [FMT_R8_UNORM]      = { VK_FORMAT_R8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, 1, 0 },
-    [FMT_RGB10A2_UNORM] = { VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_IMAGE_ASPECT_COLOR_BIT, 4, 0 },
-    [FMT_R11G11B10F]    = { VK_FORMAT_B10G11R11_UFLOAT_PACK32, VK_IMAGE_ASPECT_COLOR_BIT, 4, 0 },
-    [FMT_D16_UNORM]     = { VK_FORMAT_D16_UNORM, VK_IMAGE_ASPECT_DEPTH_BIT, 2, 0 },
-    [FMT_D24S8]         = { VK_FORMAT_D24_UNORM_S8_UINT, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 4, 0 },
-    [FMT_D32F]          = { VK_FORMAT_D32_SFLOAT, VK_IMAGE_ASPECT_DEPTH_BIT, 4, 0 },
-    [FMT_R32_UINT]      = { VK_FORMAT_R32_UINT, VK_IMAGE_ASPECT_COLOR_BIT, 4, 1 },
-    [FMT_RGBA8_UINT]    = { VK_FORMAT_R8G8B8A8_UINT, VK_IMAGE_ASPECT_COLOR_BIT, 4, 1 },
-    [FMT_RGBA8_SNORM]   = { VK_FORMAT_R8G8B8A8_SNORM, VK_IMAGE_ASPECT_COLOR_BIT, 4, 0 },
+    [FMT_NONE]            = { VK_FORMAT_UNDEFINED, 0, 0, 0, 0, 0 },
+    [FMT_RGBA8_UNORM]     = { VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, 4, 0, 0, 0 },
+    [FMT_RGBA8_SRGB]      = { VK_FORMAT_R8G8B8A8_SRGB, VK_IMAGE_ASPECT_COLOR_BIT, 4, 0, 0, 0 },
+    [FMT_BGRA8_UNORM]     = { VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, 4, 0, 0, 0 },
+    [FMT_BGRA8_SRGB]      = { VK_FORMAT_B8G8R8A8_SRGB, VK_IMAGE_ASPECT_COLOR_BIT, 4, 0, 0, 0 },
+    [FMT_RGBA16F]         = { VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, 8, 0, 0, 0 },
+    [FMT_RGBA32F]         = { VK_FORMAT_R32G32B32A32_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, 16, 0, 0, 0 },
+    [FMT_RG16F]           = { VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, 4, 0, 0, 0 },
+    [FMT_RG8_UNORM]       = { VK_FORMAT_R8G8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, 2, 0, 0, 0 },
+    [FMT_R32F]            = { VK_FORMAT_R32_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, 4, 0, 0, 0 },
+    [FMT_R16F]            = { VK_FORMAT_R16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, 2, 0, 0, 0 },
+    [FMT_R8_UNORM]        = { VK_FORMAT_R8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, 0, 0 },
+    [FMT_RGB10A2_UNORM]   = { VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_IMAGE_ASPECT_COLOR_BIT, 4, 0, 0, 0 },
+    [FMT_R11G11B10F]      = { VK_FORMAT_B10G11R11_UFLOAT_PACK32, VK_IMAGE_ASPECT_COLOR_BIT, 4, 0, 0, 0 },
+    [FMT_D16_UNORM]       = { VK_FORMAT_D16_UNORM, VK_IMAGE_ASPECT_DEPTH_BIT, 2, 0, 0, 0 },
+    [FMT_D24S8]           = { VK_FORMAT_D24_UNORM_S8_UINT, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 4, 0, 0, 0 },
+    [FMT_D32F]            = { VK_FORMAT_D32_SFLOAT, VK_IMAGE_ASPECT_DEPTH_BIT, 4, 0, 0, 0 },
+    [FMT_R32_UINT]        = { VK_FORMAT_R32_UINT, VK_IMAGE_ASPECT_COLOR_BIT, 4, 1, 0, 0 },
+    [FMT_RGBA8_UINT]      = { VK_FORMAT_R8G8B8A8_UINT, VK_IMAGE_ASPECT_COLOR_BIT, 4, 1, 0, 0 },
+    [FMT_RGBA8_SNORM]     = { VK_FORMAT_R8G8B8A8_SNORM, VK_IMAGE_ASPECT_COLOR_BIT, 4, 0, 0, 0 },
+    [FMT_ETC2_RGB8_UNORM] = { VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK, VK_IMAGE_ASPECT_COLOR_BIT, 8, 0, 4, 4 },
+    [FMT_ETC2_RGB8_SRGB]  = { VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK, VK_IMAGE_ASPECT_COLOR_BIT, 8, 0, 4, 4 },
+    [FMT_ETC2_RGBA8_UNORM]= { VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK, VK_IMAGE_ASPECT_COLOR_BIT, 16, 0, 4, 4 },
+    [FMT_ETC2_RGBA8_SRGB] = { VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK, VK_IMAGE_ASPECT_COLOR_BIT, 16, 0, 4, 4 },
+    [FMT_EAC_R11_UNORM]   = { VK_FORMAT_EAC_R11_UNORM_BLOCK, VK_IMAGE_ASPECT_COLOR_BIT, 8, 0, 4, 4 },
+    [FMT_EAC_RG11_UNORM]  = { VK_FORMAT_EAC_R11G11_UNORM_BLOCK, VK_IMAGE_ASPECT_COLOR_BIT, 16, 0, 4, 4 },
+    [FMT_ASTC_4x4_UNORM]  = { VK_FORMAT_ASTC_4x4_UNORM_BLOCK, VK_IMAGE_ASPECT_COLOR_BIT, 16, 0, 4, 4 },
+    [FMT_ASTC_4x4_SRGB]   = { VK_FORMAT_ASTC_4x4_SRGB_BLOCK, VK_IMAGE_ASPECT_COLOR_BIT, 16, 0, 4, 4 },
+    [FMT_ASTC_5x5_UNORM]  = { VK_FORMAT_ASTC_5x5_UNORM_BLOCK, VK_IMAGE_ASPECT_COLOR_BIT, 16, 0, 5, 5 },
+    [FMT_ASTC_5x5_SRGB]   = { VK_FORMAT_ASTC_5x5_SRGB_BLOCK, VK_IMAGE_ASPECT_COLOR_BIT, 16, 0, 5, 5 },
+    [FMT_ASTC_6x6_UNORM]  = { VK_FORMAT_ASTC_6x6_UNORM_BLOCK, VK_IMAGE_ASPECT_COLOR_BIT, 16, 0, 6, 6 },
+    [FMT_ASTC_6x6_SRGB]   = { VK_FORMAT_ASTC_6x6_SRGB_BLOCK, VK_IMAGE_ASPECT_COLOR_BIT, 16, 0, 6, 6 },
+    [FMT_ASTC_8x8_UNORM]  = { VK_FORMAT_ASTC_8x8_UNORM_BLOCK, VK_IMAGE_ASPECT_COLOR_BIT, 16, 0, 8, 8 },
+    [FMT_ASTC_8x8_SRGB]   = { VK_FORMAT_ASTC_8x8_SRGB_BLOCK, VK_IMAGE_ASPECT_COLOR_BIT, 16, 0, 8, 8 },
 };
 
 /* What the GPU last did with a resource. `stages`/`access` describe the last
@@ -1115,6 +1138,8 @@ Gpu *gpu_create(const GpuDesc *desc)
                 .shaderStorageImageWriteWithoutFormat = have->shaderStorageImageWriteWithoutFormat,
                 .shaderImageGatherExtended            = have->shaderImageGatherExtended,
                 .textureCompressionBC                 = have->textureCompressionBC,
+                .textureCompressionETC2               = have->textureCompressionETC2,
+                .textureCompressionASTC_LDR           = have->textureCompressionASTC_LDR,
             },
         };
         float                   priority   = 1.0f;
@@ -1170,6 +1195,8 @@ Gpu *gpu_create(const GpuDesc *desc)
     g->info.synchronization2                    = true;
     g->info.dynamic_rendering                   = true;
     g->info.draw_indirect_count                 = chosen.v12.drawIndirectCount;
+    g->info.texture_etc2                        = chosen.features.features.textureCompressionETC2;
+    g->info.texture_astc                        = chosen.features.features.textureCompressionASTC_LDR;
     for (i = 0; i < g->memory.memoryHeapCount; ++i)
     {
         bool device_local = g->memory.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
@@ -1184,6 +1211,12 @@ Gpu *gpu_create(const GpuDesc *desc)
 
     /* D24S8 does not exist on every GPU (AMD has none); D32F+S8 always does */
     memcpy(g->formats, FORMAT_TABLE, sizeof g->formats);
+    if (!g->info.texture_etc2)
+        for (i = FMT_ETC2_RGB8_UNORM; i <= FMT_EAC_RG11_UNORM; ++i)
+            g->formats[i].vk = VK_FORMAT_UNDEFINED;
+    if (!g->info.texture_astc)
+        for (i = FMT_ASTC_4x4_UNORM; i <= FMT_ASTC_8x8_SRGB; ++i)
+            g->formats[i].vk = VK_FORMAT_UNDEFINED;
     {
         VkFormatProperties properties;
 
@@ -1895,6 +1928,7 @@ Image image_create(Gpu *g, const ImageDesc *desc)
     uint32_t   index;
 
     /* a width and a height, or neither: then the image is as large as the frame, halved frame_shift times */
+    MU_ASSERT(!g->upload.open && !g->pass.open);
     MU_ASSERT(g->formats[desc->format].vk && desc->mips <= MAX_MIPS && !desc->width == !desc->height && desc->frame_shift < 32 && !(desc->width && desc->frame_shift));
     if (!mu_id_pool_create_id(&g->image_ids, &index))
         gpu_fatal("all %d image slots are in use", MAX_IMAGES);
@@ -2494,7 +2528,7 @@ static void swapchain_create(Gpu *g)
             gpu_fatal("all %d image slots are in use", MAX_IMAGES);
         s          = &g->images[index];
         s->image   = images[i];
-        s->format  = (FormatInfo){ format.format, VK_IMAGE_ASPECT_COLOR_BIT, 4, 0 };
+        s->format  = (FormatInfo){ format.format, VK_IMAGE_ASPECT_COLOR_BIT, 4, 0, 0, 0 };
         s->width   = extent.width;
         s->height  = extent.height;
         s->depth   = 1;
@@ -3306,7 +3340,11 @@ void upload_image(Upload *u, ImageSub dst, DataSpan src)
                                   mip, dst.layer, layers },
             .imageExtent      = { width, height, depth },
         };
-        offset += (uint64_t)width * height * depth * layers * s->format.bytes;
+        uint32_t bw = s->format.block_w ? s->format.block_w : 1u;
+        uint32_t bh = s->format.block_h ? s->format.block_h : 1u;
+        uint64_t bx = ((uint64_t)width + bw - 1u) / bw;
+        uint64_t by = ((uint64_t)height + bh - 1u) / bh;
+        offset += bx * by * depth * layers * s->format.bytes;
     }
     MU_ASSERT(offset <= src.size);
     g->recording->upload_bytes += offset;
@@ -3787,4 +3825,159 @@ bool gpu_cmd_end_and_submit(Gpu *g, GpuCmd *cmd)
         timeline_wait(g, g->submitted);
     }
     return true;
+}
+
+/* ============================================================================
+ * 14. ASSET / FILE / TEXTURE LOADING
+ * ==========================================================================*/
+
+void assets_set_android_manager(void *mgr) { (void)mgr; }
+
+uint8_t *load_file_bytes(const char *path, size_t *out_sz)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f)
+        return NULL;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz <= 0)
+    {
+        fclose(f);
+        return NULL;
+    }
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz + 1u);
+    if (buf)
+    {
+        size_t n = fread(buf, 1, (size_t)sz, f);
+        buf[n]   = '\0';
+        *out_sz  = n;
+    }
+    fclose(f);
+    return buf;
+}
+
+Format ktx2_to_format(uint32_t vk_fmt)
+{
+    switch (vk_fmt)
+    {
+        case 157u: return FMT_ASTC_4x4_UNORM;   /* VK_FORMAT_ASTC_4x4_UNORM_BLOCK */
+        case 158u: return FMT_ASTC_4x4_SRGB;    /* VK_FORMAT_ASTC_4x4_SRGB_BLOCK */
+        case 159u: return FMT_ASTC_5x5_UNORM;   /* VK_FORMAT_ASTC_5x5_UNORM_BLOCK */
+        case 161u: return FMT_ASTC_6x6_UNORM;   /* VK_FORMAT_ASTC_6x6_UNORM_BLOCK */
+        case 165u: return FMT_ASTC_8x8_UNORM;   /* VK_FORMAT_ASTC_8x8_UNORM_BLOCK */
+        case 151u: return FMT_ETC2_RGBA8_UNORM; /* VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK */
+        default:   return FMT_NONE;
+    }
+}
+
+bool try_upload_ktx2(Gpu *g, const char *path, Image *out_img,
+                     uint32_t *out_w, uint32_t *out_h, uint32_t *out_mips)
+{
+    static const uint8_t KTX2_MAGIC[12] = { 0xAB, 'K', 'T', 'X', ' ', '2', '0', 0xBB, '\r', '\n', 0x1A, '\n' };
+    size_t   sz    = 0;
+    uint8_t *bytes = load_file_bytes(path, &sz);
+    if (!bytes)
+        return false;
+    if (sz < 104u || memcmp(bytes, KTX2_MAGIC, 12u) != 0)
+    {
+        free(bytes);
+        return false;
+    }
+
+    uint32_t vk_fmt = 0, w = 0, h = 0, levels = 0, supercomp = 0;
+    memcpy(&vk_fmt, bytes + 12u, 4u);
+    memcpy(&w, bytes + 20u, 4u);
+    memcpy(&h, bytes + 24u, 4u);
+    memcpy(&levels, bytes + 36u, 4u);
+    memcpy(&supercomp, bytes + 40u, 4u);
+    if (levels == 0u)
+        levels = 1u;
+
+    Format  fmt     = ktx2_to_format(vk_fmt);
+    bool    is_astc = (fmt >= FMT_ASTC_4x4_UNORM && fmt <= FMT_ASTC_8x8_SRGB);
+    bool    is_etc2 = (fmt >= FMT_ETC2_RGB8_UNORM && fmt <= FMT_EAC_RG11_UNORM);
+    if (supercomp != 0u || fmt == FMT_NONE || (is_astc && !g->info.texture_astc) || (is_etc2 && !g->info.texture_etc2)
+        || sz < 80u + (size_t)levels * 24u)
+    {
+        free(bytes);
+        return false;
+    }
+
+    Image img = image_create(g, &(ImageDesc){
+        .name   = path,
+        .width  = w,
+        .height = h,
+        .mips   = levels,
+        .format = fmt,
+        .usage  = IMG_SAMPLED | IMG_XFER_DST,
+    });
+    Upload *u = upload_begin(g);
+    for (uint32_t lv = 0; lv < levels; ++lv)
+    {
+        uint64_t byte_off = 0, byte_len = 0;
+        memcpy(&byte_off, bytes + 80u + lv * 24u, 8u);
+        memcpy(&byte_len, bytes + 88u + lv * 24u, 8u);
+        if (byte_off + byte_len <= sz)
+            upload_image(u, SUB_MIP(img, (uint16_t)lv, 1u), (DataSpan){ bytes + byte_off, (uint32_t)byte_len });
+    }
+    upload_end(g, u);
+    free(bytes);
+    *out_img = img;
+    if (out_w)
+        *out_w = w;
+    if (out_h)
+        *out_h = h;
+    if (out_mips)
+        *out_mips = levels;
+    return true;
+}
+
+Image upload_png_format(Gpu *g, const char *path, Format fmt, uint32_t *out_w, uint32_t *out_h)
+{
+    size_t   sz    = 0;
+    uint8_t *bytes = load_file_bytes(path, &sz);
+    int      w = 0, h = 0, ch = 0;
+    uint8_t *px = bytes ? stbi_load_from_memory(bytes, (int)sz, &w, &h, &ch, 4) : NULL;
+    free(bytes);
+    if (!px || w <= 0 || h <= 0)
+    {
+        if (px)
+            stbi_image_free(px);
+        gpu_fatal("failed to load texture '%s'", path);
+    }
+
+    /* Create before upload_begin to match mobile's create-before-upload contract. */
+    Image img = image_create(g, &(ImageDesc){
+        .name   = path,
+        .width  = (uint32_t)w,
+        .height = (uint32_t)h,
+        .format = fmt,
+        .usage  = IMG_SAMPLED | IMG_XFER_DST,
+    });
+    Upload *u = upload_begin(g);
+    upload_image(u, SUB(img), (DataSpan){ px, (uint32_t)(w * h * 4) });
+    upload_end(g, u);
+    stbi_image_free(px);
+    if (out_w)
+        *out_w = (uint32_t)w;
+    if (out_h)
+        *out_h = (uint32_t)h;
+    return img;
+}
+
+Image upload_png(Gpu *g, const char *path, uint32_t *out_w, uint32_t *out_h)
+{
+    return upload_png_format(g, path, FMT_RGBA8_UNORM, out_w, out_h);
+}
+
+Image upload_texture(Gpu *g, const char *ktx_path, const char *png_path,
+                     uint32_t *out_w, uint32_t *out_h, uint32_t *out_mips)
+{
+    Image ktx_img = IMAGE_NIL;
+    if (ktx_path && try_upload_ktx2(g, ktx_path, &ktx_img, out_w, out_h, out_mips))
+        return ktx_img;
+    if (out_mips)
+        *out_mips = 1u;
+    return upload_png(g, png_path, out_w, out_h);
 }

@@ -22,7 +22,7 @@ int main(int argc, char **argv) {
     uint32_t first=info.draw_indirect_first_instance?1:0;
     VkDrawIndirectCommand d[2]={{3,1,1,first},{3,1,1,first}};
     VkDrawIndexedIndirectCommand di[2]={{3,1,0,1,first},{3,1,0,1,first}};
-    Upload *u=begin_upload(g); assert(u); upload_buffer(u,index,indices); upload_buffer(u,indirect,d); upload_buffer(u,indexed,di); upload_buffer(u,count,&n); end_upload(u);
+    Upload *u=upload_begin(g); assert(u); upload_buffer(u, index, (DataSpan){ indices, (uint32_t)(index).size }); upload_buffer(u, indirect, (DataSpan){ d, (uint32_t)(indirect).size }); upload_buffer(u, indexed, (DataSpan){ di, (uint32_t)(indexed).size }); upload_buffer(u, count, (DataSpan){ &n, (uint32_t)(count).size }); upload_end(g, u);
     if (info.multi_draw_indirect) for (int mode=0;mode<(info.draw_indirect_count?3:2);++mode) {
         PassDesc pd={.kind=PASS_GRAPHICS,.pipe=pipe,.state=state,.width=8,.height=8,.color_count=1,
             .colors={attach_clear(image,0,0,0,1)},.buffer_count=3,.buffers={use_index_read(index),use_indirect_read(mode?indexed:indirect),use_indirect_read(count)}};

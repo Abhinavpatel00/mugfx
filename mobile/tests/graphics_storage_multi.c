@@ -13,8 +13,8 @@ int main(int argc, char **argv) {
     uint32_t zero[64]={0}, count[4]={0,1,2,7}; uint16_t indices[3]={0,1,2};
     VkDrawIndirectCommand draws[2]={{3,1,0,0},{3,1,0,0}};
     VkDrawIndexedIndirectCommand indexed[2]={{3,1,0,0,0},{3,1,0,0,0}};
-    Upload *u=begin_upload(g); assert(u); upload_buffer(u,r,zero); upload_buffer(u,ir,indices);
-    upload_buffer(u,dr,draws); upload_buffer(u,idr,indexed); upload_buffer(u,cr,count); end_upload(u);
+    Upload *u=upload_begin(g); assert(u); upload_buffer(u, r, (DataSpan){ zero, (uint32_t)(r).size }); upload_buffer(u, ir, (DataSpan){ indices, (uint32_t)(ir).size });
+    upload_buffer(u, dr, (DataSpan){ draws, (uint32_t)(dr).size }); upload_buffer(u, idr, (DataSpan){ indexed, (uint32_t)(idr).size }); upload_buffer(u, cr, (DataSpan){ count, (uint32_t)(cr).size }); upload_end(g, u);
     ShaderId generator=shader_load_path(g,argv[3],STAGE_COMPUTE); assert(generator);
     Pipe count_pipe=pipe_compute(g,generator); assert(HANDLE_VALID(count_pipe));
     Range whole=RANGE(indirect,128);

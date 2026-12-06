@@ -224,7 +224,7 @@ int main(int argc, char **argv) {
         assert(frame_stats(g).scopes[0].gpu_valid);
         Buffer buffer = buffer_host(g, 64); assert(HANDLE_VALID(buffer));
         Range range = RANGE(buffer, 64); uint32_t zero[16] = {0};
-        Upload *upload = begin_upload(g); assert(upload); upload_buffer(upload, range, zero); end_upload(upload);
+        Upload *upload = upload_begin(g); assert(upload); upload_buffer(upload, range, (DataSpan){ zero, (uint32_t)(range).size }); upload_end(g, upload);
         ShaderId cs = shader_load_path(g, argv[3], STAGE_COMPUTE); assert(cs);
         Pipe compute = pipe_compute(g, cs); assert(HANDLE_VALID(compute));
         PassDesc desc = {.kind = PASS_COMPUTE, .pipe = compute, .buffer_count = 1,

@@ -96,8 +96,40 @@ typedef enum Format {
     FMT_RGBA8_UINT,
     FMT_RGBA8_SNORM,
 
+    FMT_ETC2_RGB8_UNORM,
+    FMT_ETC2_RGB8_SRGB,
+    FMT_ETC2_RGBA8_UNORM,
+    FMT_ETC2_RGBA8_SRGB,
+    FMT_EAC_R11_UNORM,
+    FMT_EAC_RG11_UNORM,
+
+    FMT_ASTC_4x4_UNORM,
+    FMT_ASTC_4x4_SRGB,
+    FMT_ASTC_5x5_UNORM,
+    FMT_ASTC_5x5_SRGB,
+    FMT_ASTC_6x6_UNORM,
+    FMT_ASTC_6x6_SRGB,
+    FMT_ASTC_8x8_UNORM,
+    FMT_ASTC_8x8_SRGB,
+
     FMT_COUNT
 } Format;
+
+/* IEEE-754 float32 -> float16 (round-towards-zero, clamp overflow to +/-inf). */
+static inline uint16_t f32_to_f16(float f) {
+    union { float f; uint32_t u; } v = { f };
+    uint32_t x    = v.u;
+    uint32_t sign = (x >> 16) & 0x8000u;
+    int32_t  exp  = (int32_t)((x >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = x & 0x007FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return (uint16_t)sign;
+        mant = (mant | 0x00800000u) >> (1 - exp);
+        return (uint16_t)(sign | (mant >> 13));
+    }
+    if (exp >= 31) return (uint16_t)(sign | 0x7C00u);
+    return (uint16_t)(sign | ((uint32_t)exp << 10) | (mant >> 13));
+}
 
 typedef enum Access {
     ACC_READ,
@@ -282,6 +314,8 @@ typedef struct GpuInfo {
     bool synchronization2;
     bool dynamic_rendering;
     bool draw_indirect_count;
+    bool texture_etc2;
+    bool texture_astc;
 } GpuInfo;
 
 Gpu *gpu_create(const GpuDesc *desc);
@@ -365,7 +399,7 @@ typedef struct SamplerDesc {
     Compare compare;
 } SamplerDesc;
 
-// General creation.
+// General creation. Must be called outside an open pass or upload batch.
 Buffer buffer_create(Gpu *g, const BufferDesc *desc);
 Image image_create(Gpu *g, const ImageDesc *desc);
 Sampler sampler_create(Gpu *g, const SamplerDesc *desc);
@@ -927,6 +961,7 @@ void dispatch_indirect(
 // ============================================================
 // 18. UPLOADS
 // ============================================================
+// Resource creation (image_create) is forbidden while an upload batch is open.
 
 Upload *upload_begin(Gpu *g);
 
@@ -1041,6 +1076,20 @@ void pass_scope(Pass *p, const char *name);
 
 void gpu_profile(Gpu *g, bool enabled);
 void gpu_dump_stats(const Gpu *g, const char *path);
+
+// ============================================================
+// 20b. ASSET / FILE / TEXTURE LOADING
+// ============================================================
+// On Android, pass ANativeActivity->assetManager once at startup before loading assets.
+void     assets_set_android_manager(void *mgr);
+uint8_t *load_file_bytes(const char *path, size_t *out_sz);
+Format   ktx2_to_format(uint32_t vk_fmt);
+bool     try_upload_ktx2(Gpu *g, const char *path, Image *out_img,
+                         uint32_t *out_w, uint32_t *out_h, uint32_t *out_mips);
+Image    upload_png_format(Gpu *g, const char *path, Format fmt, uint32_t *out_w, uint32_t *out_h);
+Image    upload_png(Gpu *g, const char *path, uint32_t *out_w, uint32_t *out_h);
+Image    upload_texture(Gpu *g, const char *ktx_path, const char *png_path,
+                        uint32_t *out_w, uint32_t *out_h, uint32_t *out_mips);
 
 // ============================================================
 // 21. OPTIONAL VULKAN ESCAPE

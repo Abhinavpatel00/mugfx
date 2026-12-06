@@ -80,8 +80,8 @@ int main(int argc, char **argv) {
 #endif
     Buffer b=buffer_create(g,&(BufferDesc){.size=128,.usage=BUF_DEVICE,.host_visible=true}); assert(HANDLE_VALID(b));
     Range all=RANGE_AT(b,0,128), small=RANGE_AT(b,12,4); uint32_t values[32]={0};
-    Upload *u=begin_upload(g); assert(u); upload_buffer(u,all,values);
-    assert(!HANDLE_VALID(upload_buffer_async(g,small,values))); end_upload(u);
+    Upload *u=upload_begin(g); assert(u); upload_buffer(u, all, (DataSpan){ values, (uint32_t)(all).size });
+    assert(!HANDLE_VALID(upload_buffer_async(g,small,values))); upload_end(g, u);
     ShaderId shader=shader_load_path(g,argv[1],STAGE_COMPUTE); assert(shader);
     Pipe pipe=pipe_compute(g,shader); assert(HANDLE_VALID(pipe));
     unsigned qi=queue_waits, di=idle_waits, su=submits;

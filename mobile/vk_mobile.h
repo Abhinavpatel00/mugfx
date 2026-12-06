@@ -202,6 +202,22 @@ typedef enum Format {
     FMT_COUNT
 } Format;
 
+/* IEEE-754 float32 -> float16 (round-towards-zero, clamp overflow to +/-inf). */
+static inline uint16_t f32_to_f16(float f) {
+    union { float f; uint32_t u; } v = { f };
+    uint32_t x    = v.u;
+    uint32_t sign = (x >> 16) & 0x8000u;
+    int32_t  exp  = (int32_t)((x >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = x & 0x007FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return (uint16_t)sign;
+        mant = (mant | 0x00800000u) >> (1 - exp);
+        return (uint16_t)(sign | (mant >> 13));
+    }
+    if (exp >= 31) return (uint16_t)(sign | 0x7C00u);
+    return (uint16_t)(sign | ((uint32_t)exp << 10) | (mant >> 13));
+}
+
 // Narrow vertex formats can reduce vertex bandwidth.
 typedef enum VertexFormat {
     ATTR_NONE = 0,
@@ -458,6 +474,8 @@ typedef struct GpuInfo {
     bool draw_indirect_first_instance;
     bool shader_draw_parameters;    // SPIR-V DrawParameters, Vulkan 1.1 feature
     bool multi_draw_indirect;
+    bool texture_etc2;
+    bool texture_astc;
 } GpuInfo;
 
 Gpu *gpu_create(const GpuDesc *desc);
@@ -621,6 +639,7 @@ typedef struct SamplerDesc {
     Compare compare;
 } SamplerDesc;
 
+// General creation. Must be called outside an open pass or upload batch.
 Buffer  buffer_create(Gpu *g, const BufferDesc *desc);
 Image   image_create(Gpu *g, const ImageDesc *desc);
 Sampler sampler_create(Gpu *g, const SamplerDesc *desc);
@@ -1351,13 +1370,14 @@ UploadTicketStatus upload_ticket_wait(Gpu *g, UploadTicket ticket, uint64_t time
 bool upload_ticket_release(Gpu *g, UploadTicket ticket);
 
 // Existing synchronous Upload behavior is unchanged.
-Upload *begin_upload(Gpu *g);
-void      end_upload(Upload *u);
+// Resource creation (image_create) is forbidden while an upload batch is open.
+Upload *upload_begin(Gpu *g);
+void    upload_end(Gpu *g, Upload *u);
 
-void upload_buffer(Upload *u, Range dst, const void *data);
+void upload_buffer(Upload *u, Range dst, DataSpan src);
 // Whole mip/layer or 3-D mip; depth or stencil aspect is selected by ImageSub.
 // D24S8 aspect uploads/copies require the destination already initialized.
-void upload_image(Upload *u, ImageSub dst, const void *data, uint64_t size);
+void upload_image(Upload *u, ImageSub dst, DataSpan src);
 void copy_buffer(Upload *u, Range src, Range dst);
 void copy_image(Upload *u, ImageSub src, ImageSub dst);
 // Requires transfer source/destination usage and initialized base mip per layer.
@@ -1485,5 +1505,19 @@ FrameStats frame_stats(const Gpu *g);
 // none has completed. The copy remains valid across later frames. Intermediate
 // results may be superseded; this is not a queue of every frame.
 bool gpu_profile_result(const Gpu *g, GpuProfileResult *out);
+
+// ============================================================
+// 20. ASSET / FILE / TEXTURE LOADING
+// ============================================================
+// On Android, pass ANativeActivity->assetManager once at startup before loading assets.
+void     assets_set_android_manager(void *mgr);
+uint8_t *load_file_bytes(const char *path, size_t *out_sz);
+Format   ktx2_to_format(uint32_t vk_fmt);
+bool     try_upload_ktx2(Gpu *g, const char *path, Image *out_img,
+                         uint32_t *out_w, uint32_t *out_h, uint32_t *out_mips);
+Image    upload_png_format(Gpu *g, const char *path, Format fmt, uint32_t *out_w, uint32_t *out_h);
+Image    upload_png(Gpu *g, const char *path, uint32_t *out_w, uint32_t *out_h);
+Image    upload_texture(Gpu *g, const char *ktx_path, const char *png_path,
+                        uint32_t *out_w, uint32_t *out_h, uint32_t *out_mips);
 
 #endif // VK_MOBILE_H

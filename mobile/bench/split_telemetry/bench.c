@@ -38,7 +38,7 @@ int main(int argc, char **argv) {
         .usage = IMG_ATTACH | IMG_SAMPLED | IMG_XFER_SRC});
     Buffer buf = buffer_host(g, 256); assert(HANDLE_VALID(img) && HANDLE_VALID(buf));
     Range range = RANGE(buf, 256); uint32_t zero[64] = {0};
-    Upload *upload = begin_upload(g); assert(upload); upload_buffer(upload, range, zero); end_upload(upload);
+    Upload *upload = upload_begin(g); assert(upload); upload_buffer(upload, range, (DataSpan){ zero, (uint32_t)(range).size }); upload_end(g, upload);
     PassDesc d = {.name = "split telemetry benchmark", .kind = PASS_GRAPHICS, .pipe = plain,
         .state = state, .width = 8, .height = 8, .color_count = 1, .colors = {attach_clear(img, 0, 0, 0, 1)}};
 

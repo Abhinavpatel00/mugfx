@@ -30,7 +30,7 @@ int main(int argc, char **argv) {
     VkSurfaceKHR surface; assert(make && make(gpu_raw_instance(g),&ci,NULL,&surface)==VK_SUCCESS);
     assert(gpu_set_surface(g,surface));
     Buffer b=buffer_host(g,64); assert(HANDLE_VALID(b)); Range all=RANGE_AT(b,0,64), value=RANGE_AT(b,12,4);
-    uint32_t zero[16]={0}; Upload *u=begin_upload(g); assert(u); upload_buffer(u,all,zero); end_upload(u);
+    uint32_t zero[16]={0}; Upload *u=upload_begin(g); assert(u); upload_buffer(u, all, (DataSpan){ zero, (uint32_t)(all).size }); upload_end(g, u);
     ShaderId shader=shader_load_path(g,argv[1],STAGE_COMPUTE); assert(shader);
     Pipe pipe=pipe_compute(g,shader); assert(HANDLE_VALID(pipe));
     PassDesc desc={.kind=PASS_COMPUTE,.pipe=pipe,.buffer_count=1,.buffers={use_storage_buffer(all,ACC_RW,STAGE_COMPUTE)}};

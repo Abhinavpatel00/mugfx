@@ -152,8 +152,17 @@ Buffer fg_buffer(const Fg *fg, FgBuffer buf);
 static inline void fg_bind_tex(const Fg *fg, Pass *p, FgImage img) {
     bind_sampled_image(p, SUB(fg_image(fg, img)));
 }
+static inline void fg_bind_tex_at(const Fg *fg, Pass *p, uint32_t slot, FgImage img) {
+    bind_sampled_image_at(p, slot, SUB(fg_image(fg, img)));
+}
+static inline void fg_bind_sampler_at(Pass *p, uint32_t slot, Sampler sampler) {
+    bind_sampler_at(p, slot, sampler);
+}
 static inline void fg_bind_img(const Fg *fg, Pass *p, FgImage img) {
     bind_storage_image(p, SUB(fg_image(fg, img)));
+}
+static inline void fg_bind_img_at(const Fg *fg, Pass *p, uint32_t slot, FgImage img) {
+    bind_storage_image_at(p, slot, SUB(fg_image(fg, img)));
 }
 static inline void fg_bind_tile(const Fg *fg, Pass *p, uint32_t input_slot, FgImage img) {
     bind_tile_input(p, input_slot, SUB(fg_image(fg, img)));

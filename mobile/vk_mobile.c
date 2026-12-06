@@ -110,9 +110,12 @@ typedef struct PassExtraPool {
     VkDescriptorPool pool;
     struct PassExtraPool *next;
 } PassExtraPool;
-typedef struct PassImgKey {
+typedef struct PassImgSlotKey {
     uint32_t img_index, img_gen;
     uint16_t mip, mips, layer, layers;
+} PassImgSlotKey;
+typedef struct PassImgKey {
+    PassImgSlotKey slots[BIND_SAMPLED_SLOTS];
     uint8_t storage;
 } PassImgKey;
 typedef struct PassImgBind {
@@ -121,7 +124,8 @@ typedef struct PassImgBind {
     uint8_t used;
 } PassImgBind;
 typedef struct PassSampKey {
-    uint32_t index, gen;
+    uint32_t index[BIND_SAMPLER_SLOTS];
+    uint32_t gen[BIND_SAMPLER_SLOTS];
 } PassSampKey;
 typedef struct PassSampBind {
     PassSampKey key;
@@ -432,6 +436,10 @@ struct Pass {
     uint32_t bound_vertex_bindings;
     Range vertex_ranges[MAX_VERTEX_BUFFERS];
     VkDescriptorSet bound_sets[10];
+    ImageSub tex_slots[BIND_SAMPLED_SLOTS];
+    Sampler samp_slots[BIND_SAMPLER_SLOTS];
+    ImageSub storage_slots[BIND_STORAGE_SLOTS];
+    uint8_t dirty_bindful;
     PassImgBind img_binds[PASS_IMG_CACHE_CAP];
     PassSampBind samp_binds[PASS_SAMP_CACHE_CAP];
     PassBufBind buf_binds[PASS_BUF_CACHE_CAP];
@@ -803,10 +811,12 @@ Gpu *gpu_create(const GpuDesc *desc) {
         if (g->sampled_capacity < 2 || g->sampler_capacity < 2 || g->storage_capacity < 2 ||
             g->sampled_capacity > MAX_BINDLESS_TEXTURES || g->sampler_capacity > MAX_BINDLESS_SAMPLERS ||
             g->storage_capacity > MAX_BINDLESS_STORAGE ||
-            g->sampled_capacity > g->properties.limits.maxPerStageDescriptorSampledImages ||
-            g->sampler_capacity > g->properties.limits.maxPerStageDescriptorSamplers ||
-            g->storage_capacity > g->properties.limits.maxPerStageDescriptorStorageImages ||
-            (uint64_t)g->sampled_capacity + g->sampler_capacity + g->storage_capacity > g->properties.limits.maxPerStageResources) goto error;
+            (uint64_t)g->sampled_capacity + BIND_SAMPLED_SLOTS - 1u > g->properties.limits.maxPerStageDescriptorSampledImages ||
+            (uint64_t)g->sampler_capacity + BIND_SAMPLER_SLOTS - 1u > g->properties.limits.maxPerStageDescriptorSamplers ||
+            (uint64_t)g->storage_capacity + BIND_STORAGE_SLOTS - 1u > g->properties.limits.maxPerStageDescriptorStorageImages ||
+            (uint64_t)g->sampled_capacity + g->sampler_capacity + g->storage_capacity +
+                BIND_SAMPLED_SLOTS + BIND_SAMPLER_SLOTS + BIND_STORAGE_SLOTS - 3u >
+                g->properties.limits.maxPerStageResources) goto error;
         g->sampled_descriptors = host_arena_push(&g->persistent_arena, g->sampled_capacity * sizeof *g->sampled_descriptors);
         g->storage_descriptors = host_arena_push(&g->persistent_arena, g->storage_capacity * sizeof *g->storage_descriptors);
         g->sampler_descriptors = host_arena_push(&g->persistent_arena, g->sampler_capacity * sizeof *g->sampler_descriptors);
@@ -904,20 +914,30 @@ Gpu *gpu_create(const GpuDesc *desc) {
     VkCommandPoolCreateInfo pool = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
         .queueFamilyIndex = g->queue_family, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT };
     if (vkCreateCommandPool(g->device, &pool, NULL, &g->command_pool) != VK_SUCCESS) goto error;
+    static const VkDescriptorType types[3] = {
+        VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+    };
+    static const uint32_t slots[3] = { BIND_SAMPLED_SLOTS, BIND_SAMPLER_SLOTS, BIND_STORAGE_SLOTS };
     if (g->bindless) {
-        VkDescriptorType types[3] = { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE };
         uint32_t counts[3] = {g->sampled_capacity, g->sampler_capacity, g->storage_capacity};
         VkDescriptorPoolSize sizes[3];
         for (uint32_t i = 0; i < 3; ++i) {
-            VkDescriptorSetLayoutBinding binding = { .binding = 0, .descriptorType = types[i], .descriptorCount = counts[i],
-                .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT };
-            VkDescriptorBindingFlags flags = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
+            VkDescriptorSetLayoutBinding bindings[BIND_SAMPLED_SLOTS];
+            VkDescriptorBindingFlags flags[BIND_SAMPLED_SLOTS];
+            for (uint32_t b = 0; b < slots[i]; ++b) {
+                bindings[b] = (VkDescriptorSetLayoutBinding){
+                    .binding = b, .descriptorType = types[i], .descriptorCount = b == 0 ? counts[i] : 1u,
+                    .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT
+                };
+                flags[b] = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
+            }
             VkDescriptorSetLayoutBindingFlagsCreateInfo binding_flags = {
-                .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO, .bindingCount = 1, .pBindingFlags = &flags };
+                .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+                .bindingCount = slots[i], .pBindingFlags = flags };
             VkDescriptorSetLayoutCreateInfo lc = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-                .pNext = &binding_flags, .bindingCount = 1, .pBindings = &binding };
+                .pNext = &binding_flags, .bindingCount = slots[i], .pBindings = bindings };
             if (vkCreateDescriptorSetLayout(g->device, &lc, NULL, &g->descriptor_layouts[i]) != VK_SUCCESS) goto error;
-            sizes[i] = (VkDescriptorPoolSize){types[i], counts[i]};
+            sizes[i] = (VkDescriptorPoolSize){types[i], counts[i] + slots[i] - 1u};
         }
         VkDescriptorPoolCreateInfo pc = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
             .maxSets = 3, .poolSizeCount = 3, .pPoolSizes = sizes };
@@ -926,13 +946,20 @@ Gpu *gpu_create(const GpuDesc *desc) {
             .descriptorPool = g->descriptor_pool, .descriptorSetCount = 3, .pSetLayouts = g->descriptor_layouts };
         if (vkAllocateDescriptorSets(g->device, &da, g->descriptor_sets) != VK_SUCCESS) goto error;
     } else {
-        // Fixed single descriptors provide the same set ABI on 1.1 devices.
-        VkDescriptorType types[3] = {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
+        // Bindful multi-slot descriptors (8 sampled, 4 samplers, 4 storage) provide the same set ABI on 1.1 devices.
+        if (g->properties.limits.maxPerStageDescriptorSampledImages < BIND_SAMPLED_SLOTS ||
+            g->properties.limits.maxPerStageDescriptorSamplers < BIND_SAMPLER_SLOTS ||
+            g->properties.limits.maxPerStageDescriptorStorageImages < BIND_STORAGE_SLOTS) goto error;
         for (uint32_t i = 0; i < 3; ++i) {
-            VkDescriptorSetLayoutBinding binding = {.binding = 0, .descriptorType = types[i], .descriptorCount = 1,
-                .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT};
+            VkDescriptorSetLayoutBinding bindings[BIND_SAMPLED_SLOTS];
+            for (uint32_t b = 0; b < slots[i]; ++b) {
+                bindings[b] = (VkDescriptorSetLayoutBinding){
+                    .binding = b, .descriptorType = types[i], .descriptorCount = 1,
+                    .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT
+                };
+            }
             VkDescriptorSetLayoutCreateInfo info = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-                .bindingCount = 1, .pBindings = &binding};
+                .bindingCount = slots[i], .pBindings = bindings};
             if (vkCreateDescriptorSetLayout(g->device, &info, NULL, &g->descriptor_layouts[i]) != VK_SUCCESS) goto error;
         }
     }
@@ -942,7 +969,10 @@ Gpu *gpu_create(const GpuDesc *desc) {
     uint32_t input_limit = g->properties.limits.maxPerStageDescriptorInputAttachments;
     if (input_limit > g->properties.limits.maxDescriptorSetInputAttachments)
         input_limit = g->properties.limits.maxDescriptorSetInputAttachments;
-    uint32_t resources = g->bindless ? g->sampled_capacity + g->sampler_capacity + g->storage_capacity : 3;
+    uint32_t resources = g->bindless
+        ? g->sampled_capacity + g->sampler_capacity + g->storage_capacity +
+          BIND_SAMPLED_SLOTS + BIND_SAMPLER_SLOTS + BIND_STORAGE_SLOTS - 3u
+        : BIND_SAMPLED_SLOTS + BIND_SAMPLER_SLOTS + BIND_STORAGE_SLOTS;
     uint32_t fixed = g->descriptor_layout_count > 4 ? 2 : 1;
     uint32_t budget = g->properties.limits.maxPerStageResources;
     if (resources > budget || fixed > budget - resources) goto error;
@@ -2184,7 +2214,9 @@ static bool reflected_shader_compatible(Gpu *g, ShaderSlot *shader, const char *
         for (uint32_t j = 0; j < set->binding_count; ++j) {
             const SpvReflectDescriptorBinding *binding = set->bindings[j];
             uint32_t n = binding->set;
-            if (n >= g->descriptor_layout_count || binding->binding != 0 ||
+            static const uint32_t slot_caps[3] = { BIND_SAMPLED_SLOTS, BIND_SAMPLER_SLOTS, BIND_STORAGE_SLOTS };
+            uint32_t max_b = n < 3 ? slot_caps[n] : 1u;
+            if (n >= g->descriptor_layout_count || binding->binding >= max_b ||
                 binding->descriptor_type != (n < 5 ? types[n] : SPV_REFLECT_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) ||
                 (n >= 5 && stage != SPV_REFLECT_SHADER_STAGE_FRAGMENT_BIT)) {
                 snprintf(g->error, sizeof g->error, "reflection: incompatible descriptor set %u binding %u type %u",
@@ -2206,10 +2238,10 @@ static bool reflected_shader_compatible(Gpu *g, ShaderSlot *shader, const char *
                 }
                 count *= dim;
             }
-            uint32_t capacity = n == 0 && g->bindless ? g->sampled_capacity :
-                n == 1 && g->bindless ? g->sampler_capacity :
-                n == 2 && g->bindless ? g->storage_capacity : 1;
-            if ((runtime && (!g->bindless || n >= 3 || array->dims_count != 1)) || count > capacity) {
+            uint32_t capacity = (n == 0 && binding->binding == 0 && g->bindless) ? g->sampled_capacity :
+                (n == 1 && binding->binding == 0 && g->bindless) ? g->sampler_capacity :
+                (n == 2 && binding->binding == 0 && g->bindless) ? g->storage_capacity : 1;
+            if ((runtime && (!g->bindless || n >= 3 || binding->binding != 0 || array->dims_count != 1)) || count > capacity) {
                 snprintf(g->error, sizeof g->error, "reflection: descriptor array exceeds set %u capacity %u", n, capacity);
                 return false;
             }
@@ -2381,6 +2413,7 @@ static void compute_work_barrier(Pass *p) {
         p->compute_indirect_read = false;
     }
 }
+static bool flush_bindful_descriptors(Pass *p);
 void dispatch(Pass *p, DataSpan push, uint32_t x, uint32_t y, uint32_t z) {
     if (!p || p->failed) return;
     if (p->defer_emit) { p->defer_emit(p->defer_user, &(GpuPassCmd){ .op = GPU_OP_DISPATCH, .push = push, .u = { x, y, z, 0 } }); return; }
@@ -2392,6 +2425,7 @@ void dispatch(Pass *p, DataSpan push, uint32_t x, uint32_t y, uint32_t z) {
         z > g->properties.limits.maxComputeWorkGroupCount[2]) {
         fail(g, "invalid dispatch or push constants"); p->failed = true; return;
     }
+    if (!flush_bindful_descriptors(p)) return;
     compute_work_barrier(p);
     if (push.size) vkCmdPushConstants(p->command, g->pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                                       0, push.size, push.data);
@@ -3557,6 +3591,7 @@ void dispatch_indirect(Pass *p, DataSpan push, Range indirect) {
         push.size > MAX_PUSH_CONSTANTS || (push.size & 3u) || (push.size && !push.data)) {
         fail(g, "invalid indirect dispatch buffer or push constants"); p->failed = true; return;
     }
+    if (!flush_bindful_descriptors(p)) return;
     compute_work_barrier(p);
     VkBufferMemoryBarrier2 barrier = { .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
         .srcStageMask = buffer->writer_stages | (p->dispatches ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT : 0) |
@@ -4367,6 +4402,7 @@ static bool graphics_prepare_draw(Pass *p, DataSpan push) {
         if (!p->continuation_pass) { fail(g, "storage-write continuation render pass is unavailable"); p->failed = true; return false; }
         graphics_suspend(p, false); graphics_resume(p);
     }
+    if (!flush_bindful_descriptors(p)) return false;
     if (push.size) vkCmdPushConstants(p->command, g->pipeline_layout,
         VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
         0, push.size, push.data);
@@ -5258,20 +5294,139 @@ static VkDescriptorSet pass_image_descriptor(Pass *p, uint32_t set_index) {
     Gpu *g = p->gpu;
     static const VkDescriptorType types[3] = {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
         VK_DESCRIPTOR_TYPE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
+    static const uint32_t bindful_slots[3] = {BIND_SAMPLED_SLOTS, BIND_SAMPLER_SLOTS, BIND_STORAGE_SLOTS};
     // A snapshot owns the whole layout, including unused array elements on a
     // bindless device. Those elements are legal only when partially bound.
-    uint32_t count = !g->bindless ? 1 : set_index == 0 ? g->sampled_capacity :
-        set_index == 1 ? g->sampler_capacity : g->storage_capacity;
-    uint32_t max_sets = g->bindless ? 64u : 256u;
+    uint32_t count = !g->bindless ? bindful_slots[set_index] :
+        (set_index == 0 ? g->sampled_capacity :
+         set_index == 1 ? g->sampler_capacity : g->storage_capacity) + bindful_slots[set_index] - 1u;
+    uint32_t max_sets = g->bindless ? 64u : 128u;
     return alloc_descriptor_with_overflow(p, &p->image_pools[set_index], types[set_index],
                                         max_sets, count, g->descriptor_layouts[set_index]);
 }
-static void bind_fixed_image(Pass *p, ImageSub sub, bool storage) {
+static bool flush_bindful_descriptors(Pass *p) {
+    if (!p->dirty_bindful) return true;
+    Gpu *g = p->gpu;
+    VkPipelineBindPoint bp = p->graphics ? VK_PIPELINE_BIND_POINT_GRAPHICS : VK_PIPELINE_BIND_POINT_COMPUTE;
+    for (uint32_t storage = 0; storage < 2; ++storage) {
+        uint32_t index = storage ? BIND_STORAGE_IMAGES : BIND_SAMPLED_IMAGES;
+        if (!(p->dirty_bindful & (1u << index))) continue;
+        uint32_t cap = storage ? BIND_STORAGE_SLOTS : BIND_SAMPLED_SLOTS;
+        ImageSub *slots = storage ? p->storage_slots : p->tex_slots;
+        PassImgKey ikey = {0};
+        ikey.storage = storage ? 1 : 0;
+        for (uint32_t b = 0; b < cap; ++b) {
+            if (!slots[b].image.index) continue;
+            ikey.slots[b] = (PassImgSlotKey){
+                slots[b].image.index, slots[b].image.gen,
+                slots[b].mip, slots[b].mip_count, slots[b].layer, slots[b].layer_count
+            };
+        }
+        uint32_t ih = hash_bytes(&ikey, sizeof ikey) & (PASS_IMG_CACHE_CAP - 1u);
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        uint32_t islot = UINT32_MAX;
+        for (uint32_t step = 0; step < PASS_IMG_CACHE_CAP; ++step) {
+            uint32_t ci = (ih + step) & (PASS_IMG_CACHE_CAP - 1u);
+            if (!p->img_binds[ci].used) { islot = ci; break; }
+            if (memcmp(&p->img_binds[ci].key, &ikey, sizeof ikey) == 0) {
+                set = p->img_binds[ci].set;
+                break;
+            }
+        }
+        if (!set) {
+            set = pass_image_descriptor(p, index); if (!set) return false;
+            VkDescriptorImageInfo infos[BIND_SAMPLED_SLOTS];
+            VkWriteDescriptorSet writes[BIND_SAMPLED_SLOTS];
+            uint32_t wc = 0;
+            for (uint32_t b = 0; b < cap; ++b) {
+                ImageSub sub = slots[b];
+                if (!sub.image.index) continue;
+                ImageSlot *image = &g->images[sub.image.index];
+                VkImageViewType vtype = image->depth > 1 ? VK_IMAGE_VIEW_TYPE_3D :
+                    sub.layer_count > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+                VkImageAspectFlags aspect = depth_format(image->format) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+                bool view_cached = false;
+                VkImageView view = cached_image_view(g, image, sub.image, sub.mip, sub.mip_count,
+                                                     sub.layer, sub.layer_count, vtype, aspect, &view_cached);
+                if (!view) { fail(g, "image descriptor view creation failed"); p->failed = true; return false; }
+                if (!view_cached) {
+                    PassImageView *node = host_arena_push(&g->frame_arena, sizeof *node);
+                    if (!node) { vkDestroyImageView(g->device, view, NULL); fail(g, "image view allocation failed"); p->failed = true; return false; }
+                    node->view = view; node->next = p->extra_views; p->extra_views = node;
+                }
+                infos[wc] = (VkDescriptorImageInfo){ .imageView = view,
+                    .imageLayout = storage ? VK_IMAGE_LAYOUT_GENERAL : depth_format(image->format) ?
+                        VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+                writes[wc] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    .dstSet = set, .dstBinding = b, .descriptorCount = 1,
+                    .descriptorType = storage ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                    .pImageInfo = &infos[wc] };
+                ++wc;
+            }
+            if (wc) vkUpdateDescriptorSets(g->device, wc, writes, 0, NULL);
+            if (islot != UINT32_MAX) {
+                p->img_binds[islot].key = ikey;
+                p->img_binds[islot].set = set;
+                p->img_binds[islot].used = 1;
+            }
+        }
+        if (p->bound_sets[index] != set) {
+            p->bound_sets[index] = set;
+            vkCmdBindDescriptorSets(p->command, bp, g->pipeline_layout, index, 1, &set, 0, NULL);
+        }
+    }
+    if (p->dirty_bindful & (1u << BIND_SAMPLERS)) {
+        PassSampKey skey = {0};
+        for (uint32_t b = 0; b < BIND_SAMPLER_SLOTS; ++b) {
+            skey.index[b] = p->samp_slots[b].index;
+            skey.gen[b] = p->samp_slots[b].gen;
+        }
+        uint32_t sh = hash_bytes(&skey, sizeof skey) & (PASS_SAMP_CACHE_CAP - 1u);
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        uint32_t sslot = UINT32_MAX;
+        for (uint32_t step = 0; step < PASS_SAMP_CACHE_CAP; ++step) {
+            uint32_t idx = (sh + step) & (PASS_SAMP_CACHE_CAP - 1u);
+            if (!p->samp_binds[idx].used) { sslot = idx; break; }
+            if (memcmp(&p->samp_binds[idx].key, &skey, sizeof skey) == 0) {
+                set = p->samp_binds[idx].set;
+                break;
+            }
+        }
+        if (!set) {
+            set = pass_image_descriptor(p, BIND_SAMPLERS); if (!set) return false;
+            VkDescriptorImageInfo infos[BIND_SAMPLER_SLOTS];
+            VkWriteDescriptorSet writes[BIND_SAMPLER_SLOTS];
+            uint32_t wc = 0;
+            for (uint32_t b = 0; b < BIND_SAMPLER_SLOTS; ++b) {
+                if (!p->samp_slots[b].index) continue;
+                infos[wc] = (VkDescriptorImageInfo){ .sampler = g->samplers[p->samp_slots[b].index].sampler };
+                writes[wc] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    .dstSet = set, .dstBinding = b, .descriptorCount = 1,
+                    .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER, .pImageInfo = &infos[wc] };
+                ++wc;
+            }
+            if (wc) vkUpdateDescriptorSets(g->device, wc, writes, 0, NULL);
+            if (sslot != UINT32_MAX) {
+                p->samp_binds[sslot].key = skey;
+                p->samp_binds[sslot].set = set;
+                p->samp_binds[sslot].used = 1;
+            }
+        }
+        if (p->bound_sets[BIND_SAMPLERS] != set) {
+            p->bound_sets[BIND_SAMPLERS] = set;
+            vkCmdBindDescriptorSets(p->command, bp, g->pipeline_layout, BIND_SAMPLERS, 1, &set, 0, NULL);
+        }
+    }
+    p->dirty_bindful = 0;
+    return true;
+}
+static void bind_fixed_image_at(Pass *p, uint32_t slot, ImageSub sub, bool storage) {
     if (!p || p->failed) return;
     Gpu *g = p->gpu;
-    if (!sub.image.index || sub.image.index >= IMAGE_CAPACITY) {
-        fail(g, "pass '%s': invalid image descriptor handle {index %u, gen %u}",
-             p->split_stats.name, sub.image.index, sub.image.gen);
+    uint32_t cap = storage ? BIND_STORAGE_SLOTS : BIND_SAMPLED_SLOTS;
+    if (slot >= cap || !sub.image.index || sub.image.index >= IMAGE_CAPACITY) {
+        fail(g, "pass '%s': invalid image descriptor slot %u or handle {index %u, gen %u}",
+             p->split_stats.name, slot, sub.image.index, sub.image.gen);
         p->failed = true; return;
     }
     ImageSlot *image = &g->images[sub.image.index];
@@ -5284,107 +5439,41 @@ static void bind_fixed_image(Pass *p, ImageSub sub, bool storage) {
              p->split_stats.name, image_label(g, sub), sub.mip, mips, sub.layer, layers);
         p->failed = true; return;
     }
+    sub.mip_count = (uint16_t)mips; sub.layer_count = (uint16_t)layers;
+    ImageSub *table = storage ? p->storage_slots : p->tex_slots;
     uint32_t index = storage ? BIND_STORAGE_IMAGES : BIND_SAMPLED_IMAGES;
-    PassImgKey ikey;
-    memset(&ikey, 0, sizeof ikey);
-    ikey.img_index = sub.image.index; ikey.img_gen = sub.image.gen;
-    ikey.mip = (uint16_t)sub.mip; ikey.mips = (uint16_t)mips;
-    ikey.layer = (uint16_t)sub.layer; ikey.layers = (uint16_t)layers;
-    ikey.storage = storage ? 1 : 0;
-    uint32_t ih = hash_bytes(&ikey, sizeof ikey) & (PASS_IMG_CACHE_CAP - 1u);
-    VkDescriptorSet set = VK_NULL_HANDLE;
-    uint32_t islot = UINT32_MAX;
-    for (uint32_t step = 0; step < PASS_IMG_CACHE_CAP; ++step) {
-        uint32_t ci = (ih + step) & (PASS_IMG_CACHE_CAP - 1u);
-        if (!p->img_binds[ci].used) { islot = ci; break; }
-        if (memcmp(&p->img_binds[ci].key, &ikey, sizeof ikey) == 0) {
-            set = p->img_binds[ci].set;
-            break;
-        }
-    }
-    if (!set) {
-        VkImageViewType vtype = image->depth > 1 ? VK_IMAGE_VIEW_TYPE_3D :
-            layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
-        VkImageAspectFlags aspect = depth_format(image->format) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
-        bool view_cached = false;
-        VkImageView view = cached_image_view(g, image, sub.image, sub.mip, mips, sub.layer, layers,
-                                             vtype, aspect, &view_cached);
-        if (!view) {
-            fail(g, "image descriptor view creation failed"); p->failed = true; return;
-        }
-        if (!view_cached) {
-            PassImageView *node = host_arena_push(&g->frame_arena, sizeof *node);
-            if (!node) { vkDestroyImageView(g->device, view, NULL); fail(g, "image view allocation failed"); p->failed = true; return; }
-            node->view = view; node->next = p->extra_views; p->extra_views = node;
-        }
-        set = pass_image_descriptor(p, index); if (!set) return;
-        VkDescriptorImageInfo info = {.imageView = view,
-            .imageLayout = storage ? VK_IMAGE_LAYOUT_GENERAL : depth_format(image->format) ?
-                VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        VkWriteDescriptorSet write = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set,
-            .descriptorCount = 1, .descriptorType = storage ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-            .pImageInfo = &info};
-        vkUpdateDescriptorSets(g->device, 1, &write, 0, NULL);
-        if (islot != UINT32_MAX) {
-            p->img_binds[islot].key = ikey;
-            p->img_binds[islot].set = set;
-            p->img_binds[islot].used = 1;
-        }
-    }
-    if (p->bound_sets[index] != set) {
-        p->bound_sets[index] = set;
-        vkCmdBindDescriptorSets(p->command, p->graphics ? VK_PIPELINE_BIND_POINT_GRAPHICS : VK_PIPELINE_BIND_POINT_COMPUTE,
-            g->pipeline_layout, index, 1, &set, 0, NULL);
+    if (memcmp(&table[slot], &sub, sizeof sub) != 0 || !p->bound_sets[index] || p->bound_sets[index] == g->descriptor_sets[index]) {
+        table[slot] = sub;
+        p->dirty_bindful |= (uint8_t)(1u << index);
     }
 }
-void bind_sampled_image(Pass *p, ImageSub sub) {
+void bind_sampled_image_at(Pass *p, uint32_t slot, ImageSub sub) {
     if (!p || p->failed) return;
-    if (p->defer_emit) { p->defer_emit(p->defer_user, &(GpuPassCmd){ .op = GPU_OP_BIND_SAMPLED, .img_sub = sub }); return; }
-    bind_fixed_image(p, sub, false);
+    if (p->defer_emit) { p->defer_emit(p->defer_user, &(GpuPassCmd){ .op = GPU_OP_BIND_SAMPLED, .img_sub = sub, .u = { slot, 0, 0, 0 } }); return; }
+    bind_fixed_image_at(p, slot, sub, false);
 }
-void bind_storage_image(Pass *p, ImageSub sub) {
+void bind_sampled_image(Pass *p, ImageSub sub) { bind_sampled_image_at(p, 0, sub); }
+void bind_storage_image_at(Pass *p, uint32_t slot, ImageSub sub) {
     if (!p || p->failed) return;
-    if (p->defer_emit) { p->defer_emit(p->defer_user, &(GpuPassCmd){ .op = GPU_OP_BIND_STORAGE_IMG, .img_sub = sub }); return; }
-    bind_fixed_image(p, sub, true);
+    if (p->defer_emit) { p->defer_emit(p->defer_user, &(GpuPassCmd){ .op = GPU_OP_BIND_STORAGE_IMG, .img_sub = sub, .u = { slot, 0, 0, 0 } }); return; }
+    bind_fixed_image_at(p, slot, sub, true);
 }
-void bind_sampler(Pass *p, Sampler sampler) {
+void bind_storage_image(Pass *p, ImageSub sub) { bind_storage_image_at(p, 0, sub); }
+void bind_sampler_at(Pass *p, uint32_t slot, Sampler sampler) {
     if (!p || p->failed) return;
-    if (p->defer_emit) { p->defer_emit(p->defer_user, &(GpuPassCmd){ .op = GPU_OP_BIND_SAMPLER, .sampler = sampler }); return; }
+    if (p->defer_emit) { p->defer_emit(p->defer_user, &(GpuPassCmd){ .op = GPU_OP_BIND_SAMPLER, .sampler = sampler, .u = { slot, 0, 0, 0 } }); return; }
     Gpu *g = p->gpu;
-    if (!sampler.index || sampler.index >= SAMPLER_CAPACITY || !g->samplers[sampler.index].sampler ||
-        g->samplers[sampler.index].generation != sampler.gen) {
+    if (slot >= BIND_SAMPLER_SLOTS || !sampler.index || sampler.index >= SAMPLER_CAPACITY ||
+        !g->samplers[sampler.index].sampler || g->samplers[sampler.index].generation != sampler.gen) {
         fail(g, "invalid sampler descriptor"); p->failed = true; return;
     }
-    PassSampKey skey = { sampler.index, sampler.gen };
-    uint32_t sh = hash_bytes(&skey, sizeof skey) & (PASS_SAMP_CACHE_CAP - 1u);
-    VkDescriptorSet set = VK_NULL_HANDLE;
-    uint32_t sslot = UINT32_MAX;
-    for (uint32_t step = 0; step < PASS_SAMP_CACHE_CAP; ++step) {
-        uint32_t idx = (sh + step) & (PASS_SAMP_CACHE_CAP - 1u);
-        if (!p->samp_binds[idx].used) { sslot = idx; break; }
-        if (memcmp(&p->samp_binds[idx].key, &skey, sizeof skey) == 0) {
-            set = p->samp_binds[idx].set;
-            break;
-        }
-    }
-    if (!set) {
-        set = pass_image_descriptor(p, BIND_SAMPLERS); if (!set) return;
-        VkDescriptorImageInfo info = {.sampler = g->samplers[sampler.index].sampler};
-        VkWriteDescriptorSet write = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set,
-            .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER, .pImageInfo = &info};
-        vkUpdateDescriptorSets(g->device, 1, &write, 0, NULL);
-        if (sslot != UINT32_MAX) {
-            p->samp_binds[sslot].key = skey;
-            p->samp_binds[sslot].set = set;
-            p->samp_binds[sslot].used = 1;
-        }
-    }
-    if (p->bound_sets[BIND_SAMPLERS] != set) {
-        p->bound_sets[BIND_SAMPLERS] = set;
-        vkCmdBindDescriptorSets(p->command, p->graphics ? VK_PIPELINE_BIND_POINT_GRAPHICS : VK_PIPELINE_BIND_POINT_COMPUTE,
-            g->pipeline_layout, BIND_SAMPLERS, 1, &set, 0, NULL);
+    if (memcmp(&p->samp_slots[slot], &sampler, sizeof sampler) != 0 ||
+        !p->bound_sets[BIND_SAMPLERS] || p->bound_sets[BIND_SAMPLERS] == g->descriptor_sets[BIND_SAMPLERS]) {
+        p->samp_slots[slot] = sampler;
+        p->dirty_bindful |= (uint8_t)(1u << BIND_SAMPLERS);
     }
 }
+void bind_sampler(Pass *p, Sampler sampler) { bind_sampler_at(p, 0, sampler); }
 void bind_tile_input(Pass *p, uint32_t input_slot, ImageSub sub) {
     if (!p || p->failed) return;
     if (p->defer_emit) { p->defer_emit(p->defer_user, &(GpuPassCmd){ .op = GPU_OP_BIND_TILE_INPUT, .img_sub = sub, .u = { input_slot, 0, 0, 0 } }); return; }
@@ -5428,6 +5517,10 @@ void bind_tile_input(Pass *p, uint32_t input_slot, ImageSub sub) {
 void bind_bindless_resources(Pass *p) {
     if (!p || p->failed) return;
     if (!p->gpu->bindless) { fail(p->gpu, "bindless descriptors unavailable"); p->failed = true; return; }
+    memset(p->tex_slots, 0, sizeof p->tex_slots);
+    memset(p->samp_slots, 0, sizeof p->samp_slots);
+    memset(p->storage_slots, 0, sizeof p->storage_slots);
+    p->dirty_bindful = 0;
     memcpy(p->bound_sets, p->gpu->descriptor_sets, sizeof p->gpu->descriptor_sets);
     vkCmdBindDescriptorSets(p->command, p->graphics ? VK_PIPELINE_BIND_POINT_GRAPHICS : VK_PIPELINE_BIND_POINT_COMPUTE,
         p->gpu->pipeline_layout, 0, 3, p->gpu->descriptor_sets, 0, NULL);
@@ -6532,9 +6625,9 @@ void pass_replay_cmd(Pass *dst, const GpuPassCmd *cmd) {
     case GPU_OP_BIND_IDX:           bind_index_buffer(dst, cmd->ranges[0], (IndexType)cmd->u[0]); break;
     case GPU_OP_BIND_UBO:           bind_uniform_buffer(dst, cmd->ranges[0]); break;
     case GPU_OP_BIND_SSBO:          bind_storage_buffer(dst, cmd->ranges[0]); break;
-    case GPU_OP_BIND_SAMPLED:       bind_sampled_image(dst, cmd->img_sub); break;
-    case GPU_OP_BIND_SAMPLER:       bind_sampler(dst, cmd->sampler); break;
-    case GPU_OP_BIND_STORAGE_IMG:   bind_storage_image(dst, cmd->img_sub); break;
+    case GPU_OP_BIND_SAMPLED:       bind_sampled_image_at(dst, cmd->u[0], cmd->img_sub); break;
+    case GPU_OP_BIND_SAMPLER:       bind_sampler_at(dst, cmd->u[0], cmd->sampler); break;
+    case GPU_OP_BIND_STORAGE_IMG:   bind_storage_image_at(dst, cmd->u[0], cmd->img_sub); break;
     case GPU_OP_BIND_TILE_INPUT:    bind_tile_input(dst, cmd->u[0], cmd->img_sub); break;
     case GPU_OP_DRAW:               draw(dst, cmd->push, cmd->u[0], cmd->u[1]); break;
     case GPU_OP_DRAW_INDEXED:       draw_indexed(dst, cmd->push, cmd->u[0], cmd->u[1], cmd->u[2], (int32_t)cmd->u[3]); break;

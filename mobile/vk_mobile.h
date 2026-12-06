@@ -747,7 +747,10 @@ enum {
     BIND_STORAGE_IMAGES = 2,
     BIND_STORAGE_BUFFER = 3,
     BIND_UNIFORM_BUFFER = 4,
-    BIND_INPUT_ATTACH_0 = 5   // 5..8
+    BIND_INPUT_ATTACH_0 = 5,  // 5..8
+    BIND_SAMPLED_SLOTS  = 8,
+    BIND_SAMPLER_SLOTS  = 4,
+    BIND_STORAGE_SLOTS  = 4
 };
 
 // ============================================================
@@ -1401,13 +1404,16 @@ void bind_uniform_buffer(Pass *p, Range uniform_range);
 // or as a generic shader read for read-only access. Rebinding snapshots the
 // descriptor for prior commands; writes must be declared as ACC_WRITE/RW.
 void bind_storage_buffer(Pass *p, Range storage_range);
-// Fixed set-0 sampled image, set-1 sampler and set-2 storage image bindings
-// work without descriptor indexing. Images must have a matching ImageUse.
-// Each bind snapshots element 0; up to 64 snapshots per set per pass.
-// On a bindless device these replace that set until bind_bindless_resources().
+// Bindful set-0 sampled image (slots 0..7), set-1 sampler (slots 0..3) and
+// set-2 storage image (slots 0..3) bindings work without descriptor indexing.
+// Each slot state is flushed lazily into cached descriptor sets before draws/dispatches.
+// On a bindless device these override that set until bind_bindless_resources().
 void bind_sampled_image(Pass *p, ImageSub image);
+void bind_sampled_image_at(Pass *p, uint32_t slot, ImageSub image);
 void bind_sampler(Pass *p, Sampler sampler);
+void bind_sampler_at(Pass *p, uint32_t slot, Sampler sampler);
 void bind_storage_image(Pass *p, ImageSub image);
+void bind_storage_image_at(Pass *p, uint32_t slot, ImageSub image);
 void bind_tile_input(Pass *p, uint32_t input_slot, ImageSub image);
 static inline void bind_input_attachment(Pass *p, uint32_t input_slot, ImageSub image) {
     bind_tile_input(p, input_slot, image);

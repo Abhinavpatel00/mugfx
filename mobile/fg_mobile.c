@@ -369,9 +369,8 @@ static FgPassDesc normalize_desc(const Fg *fg, const FgPassDesc *src) {
         uint32_t mip     = d.color_count ? d.colors[0].mip : d.depth.mip;
         if (img_idx && img_idx <= fg->image_count) {
             const FgImageSlot *s = &fg->images[img_idx - 1u];
-            GpuInfo gi = gpu_info(fg->gpu);
-            uint32_t w = s->imported ? gi.width : s->resolved_desc.width;
-            uint32_t h = s->imported ? gi.height : s->resolved_desc.height;
+            uint32_t w = s->imported ? gpu_image_width(fg->gpu, s->handle) : s->resolved_desc.width;
+            uint32_t h = s->imported ? gpu_image_height(fg->gpu, s->handle) : s->resolved_desc.height;
             if (!d.width  && w) d.width  = MU_MAX(w >> mip, 1u);
             if (!d.height && h) d.height = MU_MAX(h >> mip, 1u);
         }

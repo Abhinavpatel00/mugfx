@@ -90,7 +90,7 @@ def check(reflect, stage, entry, max_sets, bindless):
         raise CheckError(f'entry {entry!r} with stage {stage!r} not found')
     categories = {
         'separate_images': 0, 'separate_samplers': 1, 'images': 2,
-        'ssbos': 3, 'ubos': 4, 'subpass_inputs': None,
+        'ssbos': 3, 'ubos': 3, 'subpass_inputs': None,
     }
     unsupported = ('textures', 'atomic_counters', 'acceleration_structures',
                    'storage_texel_buffers', 'uniform_texel_buffers', 'gl_plain_uniforms',
@@ -106,7 +106,8 @@ def check(reflect, stage, entry, max_sets, bindless):
                 raise CheckError(f'{kind} missing descriptor set or binding')
             if set_no < 0 or set_no >= max_sets or set_no >= 10:
                 raise CheckError(f'set {set_no} unavailable (max bound sets {max_sets}, backend limit 10)')
-            if binding != 0 or (expected is not None and set_no != expected) or (expected is None and not 5 <= set_no <= 9):
+            want_binding = 1 if (kind == 'ubos' and set_no == 3) else 0
+            if binding != want_binding or (expected is not None and set_no != expected) or (expected is None and not 5 <= set_no <= 9):
                 raise CheckError(f'{kind} at set {set_no}, binding {binding}: incompatible with mobile descriptor ABI')
             if (set_no, binding) in seen:
                 raise CheckError(f'multiple resources at set {set_no}, binding {binding}')

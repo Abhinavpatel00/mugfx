@@ -745,8 +745,8 @@ enum {
     BIND_SAMPLED_IMAGES = 0,
     BIND_SAMPLERS       = 1,
     BIND_STORAGE_IMAGES = 2,
-    BIND_STORAGE_BUFFER = 3,
-    BIND_UNIFORM_BUFFER = 4,
+    BIND_STORAGE_BUFFER = 3,  // binding 0
+    BIND_UNIFORM_BUFFER = 3,  // binding 1 (shares set 3 so 4-set Vulkan 1.1 GPUs support UBOs)
     BIND_INPUT_ATTACH_0 = 5,  // 5..8
     BIND_SAMPLED_SLOTS  = 8,
     BIND_SAMPLER_SLOTS  = 4,
@@ -1381,6 +1381,8 @@ Image         gpu_image_create_aliased(Gpu *g, const ImageDesc *desc, GpuAliasHe
 
 VkImage  gpu_raw_image(const Gpu *g, Image img);
 VkBuffer gpu_raw_buffer(const Gpu *g, Buffer b);
+uint32_t gpu_image_width(const Gpu *g, Image img);
+uint32_t gpu_image_height(const Gpu *g, Image img);
 uint32_t gpu_image_mips(const Gpu *g, Image img);
 uint32_t gpu_image_layers(const Gpu *g, Image img);
 bool     gpu_image_is_depth(const Gpu *g, Image img);

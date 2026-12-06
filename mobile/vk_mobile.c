@@ -133,9 +133,10 @@ typedef struct PassSampBind {
     uint8_t used;
 } PassSampBind;
 typedef struct PassBufKey {
-    uint32_t buf_index, buf_gen;
-    uint64_t offset, size;
-    uint8_t storage;
+    uint32_t ssbo_index, ssbo_gen;
+    uint64_t ssbo_offset, ssbo_size;
+    uint32_t ubo_index, ubo_gen;
+    uint64_t ubo_offset, ubo_size;
 } PassBufKey;
 typedef struct PassBufBind {
     PassBufKey key;
@@ -439,6 +440,7 @@ struct Pass {
     ImageSub tex_slots[BIND_SAMPLED_SLOTS];
     Sampler samp_slots[BIND_SAMPLER_SLOTS];
     ImageSub storage_slots[BIND_STORAGE_SLOTS];
+    Range ssbo_range, ubo_range;
     uint8_t dirty_bindful;
     PassImgBind img_binds[PASS_IMG_CACHE_CAP];
     PassSampBind samp_binds[PASS_SAMP_CACHE_CAP];
@@ -973,16 +975,27 @@ Gpu *gpu_create(const GpuDesc *desc) {
         ? g->sampled_capacity + g->sampler_capacity + g->storage_capacity +
           BIND_SAMPLED_SLOTS + BIND_SAMPLER_SLOTS + BIND_STORAGE_SLOTS - 3u
         : BIND_SAMPLED_SLOTS + BIND_SAMPLER_SLOTS + BIND_STORAGE_SLOTS;
-    uint32_t fixed = g->descriptor_layout_count > 4 ? 2 : 1;
+    uint32_t fixed = g->descriptor_layout_count > 4 ? 3 : 2;
     uint32_t budget = g->properties.limits.maxPerStageResources;
     if (resources > budget || fixed > budget - resources) goto error;
     if (input_limit > budget - resources - fixed) input_limit = budget - resources - fixed;
     if (g->descriptor_layout_count > 5 && g->descriptor_layout_count - 5 > input_limit)
         g->descriptor_layout_count = 5 + input_limit;
     for (uint32_t i = 3; i < g->descriptor_layout_count; ++i) {
+        if (i == 3) {
+            VkDescriptorSetLayoutBinding bindings[2] = {
+                { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1,
+                  .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT },
+                { .binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 1,
+                  .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT }
+            };
+            VkDescriptorSetLayoutCreateInfo info = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                .bindingCount = 2, .pBindings = bindings };
+            if (vkCreateDescriptorSetLayout(g->device, &info, NULL, &g->descriptor_layouts[i]) != VK_SUCCESS) goto error;
+            continue;
+        }
         VkDescriptorSetLayoutBinding binding = { .binding = 0,
-            .descriptorType = i == 3 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER :
-                i == 4 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT,
+            .descriptorType = i == 4 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT,
             .descriptorCount = 1, .stageFlags = i >= 5 ? VK_SHADER_STAGE_FRAGMENT_BIT :
                 VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT };
         VkDescriptorSetLayoutCreateInfo info = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
@@ -2215,9 +2228,13 @@ static bool reflected_shader_compatible(Gpu *g, ShaderSlot *shader, const char *
             const SpvReflectDescriptorBinding *binding = set->bindings[j];
             uint32_t n = binding->set;
             static const uint32_t slot_caps[3] = { BIND_SAMPLED_SLOTS, BIND_SAMPLER_SLOTS, BIND_STORAGE_SLOTS };
-            uint32_t max_b = n < 3 ? slot_caps[n] : 1u;
+            uint32_t max_b = n < 3 ? slot_caps[n] : (n == 3 ? 2u : 1u);
+            SpvReflectDescriptorType want_type = n < 3 ? types[n] :
+                (n == 3 ? (binding->binding == 1 ? SPV_REFLECT_DESCRIPTOR_TYPE_UNIFORM_BUFFER :
+                                                   SPV_REFLECT_DESCRIPTOR_TYPE_STORAGE_BUFFER) :
+                 (n == 4 ? SPV_REFLECT_DESCRIPTOR_TYPE_UNIFORM_BUFFER : SPV_REFLECT_DESCRIPTOR_TYPE_INPUT_ATTACHMENT));
             if (n >= g->descriptor_layout_count || binding->binding >= max_b ||
-                binding->descriptor_type != (n < 5 ? types[n] : SPV_REFLECT_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) ||
+                binding->descriptor_type != want_type ||
                 (n >= 5 && stage != SPV_REFLECT_SHADER_STAGE_FRAGMENT_BIT)) {
                 snprintf(g->error, sizeof g->error, "reflection: incompatible descriptor set %u binding %u type %u",
                          n, binding->binding, (unsigned)binding->descriptor_type); return false;
@@ -5162,13 +5179,12 @@ static bool resize_frame_images(Gpu *g) {
 }
 
 static VkDescriptorSet alloc_descriptor_with_overflow(Pass *p, VkDescriptorPool *pool_slot,
-                                                      VkDescriptorType type, uint32_t max_sets,
-                                                      uint32_t desc_per_set, VkDescriptorSetLayout layout) {
+                                                      const VkDescriptorPoolSize *sizes, uint32_t size_count,
+                                                      uint32_t max_sets, VkDescriptorSetLayout layout) {
     Gpu *g = p->gpu;
     if (!*pool_slot) {
-        VkDescriptorPoolSize size = {type, desc_per_set * max_sets};
         VkDescriptorPoolCreateInfo create = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-            .maxSets = max_sets, .poolSizeCount = 1, .pPoolSizes = &size};
+            .maxSets = max_sets, .poolSizeCount = size_count, .pPoolSizes = sizes};
         if (vkCreateDescriptorPool(g->device, &create, NULL, pool_slot) != VK_SUCCESS) {
             fail(g, "descriptor pool creation failed"); p->failed = true; return VK_NULL_HANDLE;
         }
@@ -5183,16 +5199,15 @@ static VkDescriptorSet alloc_descriptor_with_overflow(Pass *p, VkDescriptorPool 
         if (!ep) { fail(g, "frame arena exhausted for descriptor pool"); p->failed = true; return VK_NULL_HANDLE; }
         ep->pool = *pool_slot; ep->next = p->extra_pools; p->extra_pools = ep;
         *pool_slot = VK_NULL_HANDLE;
-        VkDescriptorPoolSize size = {type, desc_per_set * max_sets};
         VkDescriptorPoolCreateInfo create = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-            .maxSets = max_sets, .poolSizeCount = 1, .pPoolSizes = &size};
+            .maxSets = max_sets, .poolSizeCount = size_count, .pPoolSizes = sizes};
         if (vkCreateDescriptorPool(g->device, &create, NULL, pool_slot) != VK_SUCCESS) {
             fail(g, "overflow descriptor pool creation failed"); p->failed = true; return VK_NULL_HANDLE;
         }
         alloc.descriptorPool = *pool_slot;
         if (vkAllocateDescriptorSets(g->device, &alloc, &set) == VK_SUCCESS) return set;
     }
-    fail(g, "image descriptor snapshot capacity exhausted");
+    fail(g, "descriptor snapshot capacity exhausted");
     p->failed = true;
     return VK_NULL_HANDLE;
 }
@@ -5201,45 +5216,15 @@ void bind_uniform_buffer(Pass *p, Range range) {
     if (!p || p->failed) return;
     if (p->defer_emit) { p->defer_emit(p->defer_user, &(GpuPassCmd){ .op = GPU_OP_BIND_UBO, .ranges = { range } }); return; }
     Gpu *g = p->gpu; BufferSlot *buffer;
-    if (g->descriptor_layout_count <= 4 || !declared_buffer(p, range, BUFFER_ACCESS_UNIFORM, &buffer) ||
+    if (g->descriptor_layout_count <= BIND_UNIFORM_BUFFER ||
+        !declared_buffer(p, range, BUFFER_ACCESS_UNIFORM, &buffer) ||
+        !(buffer->usage & VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) ||
         range.offset % g->properties.limits.minUniformBufferOffsetAlignment ||
         range.size > g->properties.limits.maxUniformBufferRange) {
         fail(g, "invalid or undeclared uniform buffer"); p->failed = true; return;
     }
-    PassBufKey bkey;
-    memset(&bkey, 0, sizeof bkey);
-    bkey.buf_index = range.buffer.index; bkey.buf_gen = range.buffer.gen;
-    bkey.offset = range.offset; bkey.size = range.size; bkey.storage = 0;
-    uint32_t bh = hash_bytes(&bkey, sizeof bkey) & (PASS_BUF_CACHE_CAP - 1u);
-    VkDescriptorSet set = VK_NULL_HANDLE;
-    uint32_t bslot = UINT32_MAX;
-    for (uint32_t step = 0; step < PASS_BUF_CACHE_CAP; ++step) {
-        uint32_t idx = (bh + step) & (PASS_BUF_CACHE_CAP - 1u);
-        if (!p->buf_binds[idx].used) { bslot = idx; break; }
-        if (memcmp(&p->buf_binds[idx].key, &bkey, sizeof bkey) == 0) {
-            set = p->buf_binds[idx].set;
-            break;
-        }
-    }
-    if (!set) {
-        set = alloc_descriptor_with_overflow(p, &p->uniform_pool, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-                                             1024u, 1u, g->descriptor_layouts[4]);
-        if (!set) return;
-        VkDescriptorBufferInfo info = { .buffer = buffer->buffer, .offset = range.offset, .range = range.size };
-        VkWriteDescriptorSet write = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set,
-            .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &info};
-        vkUpdateDescriptorSets(g->device, 1, &write, 0, NULL);
-        if (bslot != UINT32_MAX) {
-            p->buf_binds[bslot].key = bkey;
-            p->buf_binds[bslot].set = set;
-            p->buf_binds[bslot].used = 1;
-        }
-    }
-    if (p->bound_sets[4] != set) {
-        p->bound_sets[4] = set;
-        vkCmdBindDescriptorSets(p->command, p->graphics ? VK_PIPELINE_BIND_POINT_GRAPHICS : VK_PIPELINE_BIND_POINT_COMPUTE,
-                                g->pipeline_layout, 4, 1, &set, 0, NULL);
-    }
+    p->ubo_range = range;
+    p->dirty_bindful |= (uint8_t)(1u << BIND_STORAGE_BUFFER);
 }
 
 // Descriptor snapshots keep earlier commands bound to their original range.
@@ -5254,40 +5239,8 @@ void bind_storage_buffer(Pass *p, Range range) {
         range.size > g->properties.limits.maxStorageBufferRange) {
         fail(g, "invalid or undeclared storage buffer"); p->failed = true; return;
     }
-    PassBufKey bkey;
-    memset(&bkey, 0, sizeof bkey);
-    bkey.buf_index = range.buffer.index; bkey.buf_gen = range.buffer.gen;
-    bkey.offset = range.offset; bkey.size = range.size; bkey.storage = 1;
-    uint32_t bh = hash_bytes(&bkey, sizeof bkey) & (PASS_BUF_CACHE_CAP - 1u);
-    VkDescriptorSet set = VK_NULL_HANDLE;
-    uint32_t bslot = UINT32_MAX;
-    for (uint32_t step = 0; step < PASS_BUF_CACHE_CAP; ++step) {
-        uint32_t idx = (bh + step) & (PASS_BUF_CACHE_CAP - 1u);
-        if (!p->buf_binds[idx].used) { bslot = idx; break; }
-        if (memcmp(&p->buf_binds[idx].key, &bkey, sizeof bkey) == 0) {
-            set = p->buf_binds[idx].set;
-            break;
-        }
-    }
-    if (!set) {
-        set = alloc_descriptor_with_overflow(p, &p->storage_pool, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                                             1024u, 1u, g->descriptor_layouts[BIND_STORAGE_BUFFER]);
-        if (!set) return;
-        VkDescriptorBufferInfo info = {.buffer = buffer->buffer, .offset = range.offset, .range = range.size};
-        VkWriteDescriptorSet write = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set,
-            .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &info};
-        vkUpdateDescriptorSets(g->device, 1, &write, 0, NULL);
-        if (bslot != UINT32_MAX) {
-            p->buf_binds[bslot].key = bkey;
-            p->buf_binds[bslot].set = set;
-            p->buf_binds[bslot].used = 1;
-        }
-    }
-    if (p->bound_sets[BIND_STORAGE_BUFFER] != set) {
-        p->bound_sets[BIND_STORAGE_BUFFER] = set;
-        vkCmdBindDescriptorSets(p->command, p->graphics ? VK_PIPELINE_BIND_POINT_GRAPHICS : VK_PIPELINE_BIND_POINT_COMPUTE,
-            g->pipeline_layout, BIND_STORAGE_BUFFER, 1, &set, 0, NULL);
-    }
+    p->ssbo_range = range;
+    p->dirty_bindful |= (uint8_t)(1u << BIND_STORAGE_BUFFER);
 }
 
 static VkDescriptorSet pass_image_descriptor(Pass *p, uint32_t set_index) {
@@ -5301,8 +5254,9 @@ static VkDescriptorSet pass_image_descriptor(Pass *p, uint32_t set_index) {
         (set_index == 0 ? g->sampled_capacity :
          set_index == 1 ? g->sampler_capacity : g->storage_capacity) + bindful_slots[set_index] - 1u;
     uint32_t max_sets = g->bindless ? 64u : 128u;
-    return alloc_descriptor_with_overflow(p, &p->image_pools[set_index], types[set_index],
-                                        max_sets, count, g->descriptor_layouts[set_index]);
+    VkDescriptorPoolSize pool_size = { types[set_index], count * max_sets };
+    return alloc_descriptor_with_overflow(p, &p->image_pools[set_index], &pool_size, 1u,
+                                        max_sets, g->descriptor_layouts[set_index]);
 }
 static bool flush_bindful_descriptors(Pass *p) {
     if (!p->dirty_bindful) return true;
@@ -5417,6 +5371,58 @@ static bool flush_bindful_descriptors(Pass *p) {
             vkCmdBindDescriptorSets(p->command, bp, g->pipeline_layout, BIND_SAMPLERS, 1, &set, 0, NULL);
         }
     }
+    if (p->dirty_bindful & (1u << BIND_STORAGE_BUFFER)) {
+        PassBufKey bkey;
+        memset(&bkey, 0, sizeof bkey);
+        bkey.ssbo_index = p->ssbo_range.buffer.index; bkey.ssbo_gen = p->ssbo_range.buffer.gen;
+        bkey.ssbo_offset = p->ssbo_range.offset;      bkey.ssbo_size = p->ssbo_range.size;
+        bkey.ubo_index = p->ubo_range.buffer.index;   bkey.ubo_gen = p->ubo_range.buffer.gen;
+        bkey.ubo_offset = p->ubo_range.offset;        bkey.ubo_size = p->ubo_range.size;
+        uint32_t bh = hash_bytes(&bkey, sizeof bkey) & (PASS_BUF_CACHE_CAP - 1u);
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        uint32_t bslot = UINT32_MAX;
+        for (uint32_t step = 0; step < PASS_BUF_CACHE_CAP; ++step) {
+            uint32_t idx = (bh + step) & (PASS_BUF_CACHE_CAP - 1u);
+            if (!p->buf_binds[idx].used) { bslot = idx; break; }
+            if (memcmp(&p->buf_binds[idx].key, &bkey, sizeof bkey) == 0) { set = p->buf_binds[idx].set; break; }
+        }
+        if (!set) {
+            static const VkDescriptorPoolSize pool_sizes[2] = {
+                { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1024u },
+                { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1024u }
+            };
+            set = alloc_descriptor_with_overflow(p, &p->storage_pool, pool_sizes, 2u, 1024u,
+                                                 g->descriptor_layouts[BIND_STORAGE_BUFFER]);
+            if (!set) return false;
+            VkDescriptorBufferInfo binfos[2];
+            VkWriteDescriptorSet writes[2];
+            uint32_t wc = 0;
+            if (HANDLE_VALID(p->ssbo_range.buffer)) {
+                BufferSlot *sb = &g->buffers[p->ssbo_range.buffer.index];
+                binfos[wc] = (VkDescriptorBufferInfo){ .buffer = sb->buffer, .offset = p->ssbo_range.offset, .range = p->ssbo_range.size };
+                writes[wc] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set,
+                    .dstBinding = 0u, .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &binfos[wc] };
+                ++wc;
+            }
+            if (HANDLE_VALID(p->ubo_range.buffer)) {
+                BufferSlot *ub = &g->buffers[p->ubo_range.buffer.index];
+                binfos[wc] = (VkDescriptorBufferInfo){ .buffer = ub->buffer, .offset = p->ubo_range.offset, .range = p->ubo_range.size };
+                writes[wc] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set,
+                    .dstBinding = 1u, .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &binfos[wc] };
+                ++wc;
+            }
+            if (wc) vkUpdateDescriptorSets(g->device, wc, writes, 0, NULL);
+            if (bslot != UINT32_MAX) {
+                p->buf_binds[bslot].key = bkey;
+                p->buf_binds[bslot].set = set;
+                p->buf_binds[bslot].used = 1;
+            }
+        }
+        if (p->bound_sets[BIND_STORAGE_BUFFER] != set) {
+            p->bound_sets[BIND_STORAGE_BUFFER] = set;
+            vkCmdBindDescriptorSets(p->command, bp, g->pipeline_layout, BIND_STORAGE_BUFFER, 1, &set, 0, NULL);
+        }
+    }
     p->dirty_bindful = 0;
     return true;
 }
@@ -5497,8 +5503,9 @@ void bind_tile_input(Pass *p, uint32_t input_slot, ImageSub sub) {
         if (!node) { vkDestroyImageView(g->device, view, NULL); p->failed = true; return; }
         node->view = view; node->next = p->extra_views; p->extra_views = node;
     }
-    VkDescriptorSet set = alloc_descriptor_with_overflow(p, &p->input_pool, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT,
-                                                         64u, 1u, g->descriptor_layouts[set_idx]);
+    VkDescriptorPoolSize pool_size = { VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 64u };
+    VkDescriptorSet set = alloc_descriptor_with_overflow(p, &p->input_pool, &pool_size, 1u,
+                                                         64u, g->descriptor_layouts[set_idx]);
     if (!set) return;
     VkDescriptorImageInfo info = {
         .imageView   = view,
@@ -5520,7 +5527,7 @@ void bind_bindless_resources(Pass *p) {
     memset(p->tex_slots, 0, sizeof p->tex_slots);
     memset(p->samp_slots, 0, sizeof p->samp_slots);
     memset(p->storage_slots, 0, sizeof p->storage_slots);
-    p->dirty_bindful = 0;
+    p->dirty_bindful &= (uint8_t)~0x7u;
     memcpy(p->bound_sets, p->gpu->descriptor_sets, sizeof p->gpu->descriptor_sets);
     vkCmdBindDescriptorSets(p->command, p->graphics ? VK_PIPELINE_BIND_POINT_GRAPHICS : VK_PIPELINE_BIND_POINT_COMPUTE,
         p->gpu->pipeline_layout, 0, 3, p->gpu->descriptor_sets, 0, NULL);
@@ -5935,6 +5942,16 @@ VkBuffer gpu_raw_buffer(const Gpu *g, Buffer b) {
     if (!g || !b.index || b.index >= BUFFER_CAPACITY) return VK_NULL_HANDLE;
     const BufferSlot *s = &g->buffers[b.index];
     return s->buffer && s->generation == b.gen ? s->buffer : VK_NULL_HANDLE;
+}
+uint32_t gpu_image_width(const Gpu *g, Image img) {
+    if (!g || !img.index || img.index >= IMAGE_CAPACITY) return 0u;
+    const ImageSlot *s = &g->images[img.index];
+    return s->image && s->generation == img.gen ? s->width : 0u;
+}
+uint32_t gpu_image_height(const Gpu *g, Image img) {
+    if (!g || !img.index || img.index >= IMAGE_CAPACITY) return 0u;
+    const ImageSlot *s = &g->images[img.index];
+    return s->image && s->generation == img.gen ? s->height : 0u;
 }
 uint32_t gpu_image_mips(const Gpu *g, Image img) {
     if (!g || !img.index || img.index >= IMAGE_CAPACITY) return 1u;

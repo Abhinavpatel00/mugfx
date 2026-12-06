@@ -4,16 +4,18 @@ This document records the exact architecture synthesized from the audit of `vk_d
 
 ---
 
-## 1. Current Implementation Status vs. Target Design
+## 1. Current Implementation Status
 
-An honest snapshot of what is already in the codebase today versus what still remains to be finished:
+What the code does today. The desktop and mobile backends are deliberately kept as two separate
+implementations (`desktop/fg.c` and `mobile/fg_mobile.c`); fixes are made to each one on its own.
 
-| Area | Already Implemented in Repo | Still Pending to Finish Overhaul |
+| Area | Implemented | Known limits / still open |
 | --- | --- | --- |
-| **Manual HAL (`desktop/vk.h`)** | **Completed in header:** `StageFlags` bitmask, unified `Load`/`Store` (`LOAD_KEEP`/`STORE_KEEP` + aliases), unpadded `PUSH(...)`, `gpu_bar_*` Sync2 presets, `gpu_attach_*` helpers, `GpuGraphicsPass`/`GpuComputePass`, universal `pass_end(Pass*)`, `GpuEvent` split barriers, `copy_buffer`/`copy_image`/`generate_mips`, `shader_load_code`, `frame_format`, `arena_mark`/`arena_reset_to`, `GpuAliasHeap` HAL hooks. | Sync [desktop/vk.c](file:///home/lk/games/vulkangemini/mugfx/desktop/vk.c) to implement the new `vk.h` declarations and remove old 256B/sequential-stage assumptions. |
-| **Desktop Frame Graph (`desktop/fg.h`, `fg.c`)** | Draft `Fg` already has inline recording (`fg_begin_pass`/`fg_end_pass`), `fg_attach_*`, `fg_use_*`, auto-counting arrays, dead-pass culling, dead-attachment `STORE_DISCARD`, Read Access Groups, critical-path reordering, per-mip barriers, `fg_dump_plan()`. | Update to unified `StageFlags` (drop `FG_STAGE_*`), universal `pass_end(p)`, immediate transient bindless IDs before `fg_execute()`, 3 schedule modes (`DECLARED`/`OPT`/`EXPLICIT`), true cross-format `VkDeviceMemory` aliasing via `GpuAliasHeap`, steady-state plan cache, barrier-blame JSON, and `fg_emit_c()`. |
-| **Mobile HAL (`mobile/vk_mobile.h`, `vk_mobile.c`)** | Draft explicit HAL (`GpuGraphicsPass`, `GpuComputePass`, `GpuEvent`, Sync2 + Vulkan 1.1 fallback, `vkCmdBeginDebugUtilsLabelEXT`, `LAZILY_ALLOCATED`). | Bring 7-wart unification (`StageFlags`, `LOAD_KEEP`/`STORE_KEEP`, universal `pass_end(p)`, `gpu_bar_*` presets, unified `gpu_stats`/`PassStat`), `GpuAliasHeap` (without bindless), and deferred `GpuPassCmd` with direct `bind_sampled_image` / `bind_tile_input` replay. |
-| **Mobile Frame Graph (`mobile/fg_mobile.h`, `fg_mobile.c`)** | Subpass fusion (`FG_READ_INPUT_ATTACH`), per-mip Sync2/1.1 barriers, dead-pass culling, `STORE_DISCARD`, pooled transients. | Remove `fg_sampled_id` / `fg_storage_id` (no bindless on mobile!), add immediate `fg_image(fg, h)` backed by `GpuAliasHeap`, inline `fg_pass` + `pass_end(p)`, Read Access Groups, 3 schedule modes, plan cache, and `fg_emit_c()`. |
+| **Manual HAL (`desktop/vk.h`, [`desktop/vk.c`](desktop/vk.c))** | `StageFlags` bitmask, unified `Load`/`Store`, unpadded `PUSH(...)`, `gpu_bar_*` Sync2 presets, `gpu_attach_*`, `GpuGraphicsPass`/`GpuComputePass`, universal `pass_end(Pass*)`, `GpuEvent` split barriers, copy/mip helpers, `shader_load_code`, arena marks, `GpuAliasHeap`. `gpu_cmd_barriers()` takes any number of barriers in one batch; `gpu_image_layers()` returns an image's layer count. | Pass descriptors still take at most `MAX_IMAGE_USES`/`MAX_BUFFER_USES` barriers; use `gpu_cmd_barriers()` for more. |
+| **Desktop Frame Graph (`desktop/fg.h`, `fg.c`)** | Inline `fg_pass`/`pass_end`, immediate bindless IDs for transients (per frame in flight), dead-pass culling, `STORE_DISCARD`, 3 schedule modes, Read Access Groups for images and buffers, barriers that track each mip and each array layer, one barrier batch per wave, cross-format `GpuAliasHeap` aliasing over wave lifetimes, steady-state plan cache, barrier blame (`fg_dump_plan`/`fg_dump_json`), `fg_emit_c()`, no allocation in `fg_execute`. | Layers are tracked one by one up to `FG_MAX_LAYERS` (8); images with more share one state. Waves never reorder passes; they group passes in the order the scheduler chose. `FG_SCHED_OPT` ranks by depth from the sources, not by the longest path to the end. |
+| **Mobile HAL (`mobile/vk_mobile.h`, `vk_mobile.c`)** | Explicit HAL (`GpuGraphicsPass`, `GpuComputePass`, `GpuEvent`), Sync2 with a Vulkan 1.1 fallback, debug labels, `LAZILY_ALLOCATED`, unified profiler, `GpuAliasHeap` without bindless, deferred `GpuPassCmd` replay with `bind_sampled_image`/`bind_tile_input`, `gpu_cmd_barriers()`, `gpu_image_layers()`. | Same descriptor limit as desktop. |
+| **Mobile Frame Graph (`mobile/fg_mobile.h`, `fg_mobile.c`)** | No bindless: `fg_image(fg, h)` returns a handle right away. Inline `fg_pass`/`pass_end`, subpass fusion through `FG_READ_TILE_INPUT`, Read Access Groups, barriers per mip and per layer, one barrier batch per wave of render passes, 3 schedule modes, aliasing over wave lifetimes, plan cache, `fg_emit_c()`. | Fusion needs identical colour attachments in every subpass. A union of attachments, as in Granite, would fuse more and the render-pass code already supports it. Transient packing is sorted by first use, then size. |
+| **`mui/`** | Retained-mode UI on `vk_mobile`. | `make -C mui syntax` fails: `src/mui_render.c` still uses the removed `PassDesc` API. |
 
 ---
 
@@ -47,10 +49,10 @@ An honest snapshot of what is already in the codebase today versus what still re
    - Instead of emitting redundant Read-After-Read (`RAR`) barriers or stalling on every writer-to-reader edge, consecutive passes reading the same resource are grouped into one read interval: the initial barrier waits once for the union of all reader stages/accesses (`dstStageMask = VERTEX | FRAGMENT | COMPUTE`), subsequent readers skip barriers completely (`0` RAR barriers), and the next writer waits cleanly on the unioned `srcStageMask` (`WAR`).
 3. **3 Schedule Modes (`FgSchedMode`):**
    - `FG_SCHED_DECLARED`: exact user FIFO order.
-   - `FG_SCHED_OPT`: Kahn topological sort ordered by critical-path height, producer->consumer locality, and TBDR tile-fusion opportunity (without reordering passes with `has_side_effects`).
+   - `FG_SCHED_OPT`: Kahn topological sort ranked by depth from the sources, producer->consumer locality, and TBDR tile-fusion opportunity (without reordering passes with `has_side_effects`). Passes are then grouped into waves (see §3.4).
    - `FG_SCHED_EXPLICIT`: bypasses optimization heuristics while still deriving minimal barriers and memory aliasing.
 4. **Cross-Format `VkDeviceMemory` Transient Heap Aliasing:**
-   - Computes `[first_use, last_use]` lifetime intervals on culled/scheduled passes and packs non-overlapping images (even different formats/extents/samples) onto shared `GpuAliasHeap` (`VkDeviceMemory` + `VK_IMAGE_CREATE_ALIAS_BIT`).
+   - Computes `[first_use, last_use]` lifetime intervals, measured in waves, on culled/scheduled passes and packs non-overlapping images (even different formats/extents/samples) onto shared `GpuAliasHeap` (`VkDeviceMemory` + `VK_IMAGE_CREATE_ALIAS_BIT`).
    - On Mobile, single-pass discardable targets (`MSAA` resolve sources, tile-fused intermediates) use `VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT` for zero DRAM allocation.
 5. **AI Optimization Loop (`fg_dump_plan`, `fg_dump_json`, `fg_emit_c`, `GpuEvent`):**
    - Generic frame graphs can still miss workload-specific wins (e.g., hiding a compute dispatch inside a shadow pass via `GpuEvent` split barriers, or baking steady-state graphs into zero-overhead direct HAL calls).
@@ -81,7 +83,7 @@ Every abstraction added here was audited so it introduces **zero allocations, ze
    - `DrawState` default check compares the 8-byte struct as a single `uint64_t` (`!= 0` -> 1 compare instruction), NOT byte-by-byte calls or `memset`.
    - `p->defer_emit` inside `draw()`/`bind_pipe()` is statically predictable not-taken on manual HAL paths, adding virtually 0 cycles per draw.
 4. **Zero Extra GPU Stalls / Barriers:**
-   - Coalesces all barriers needed before a pass into **one `vkCmdPipelineBarrier2`** (splitting only `BY_REGION` if mixed, or emitted directly into `VkSubpassDependency` during TBDR subpass fusion on Mobile).
+   - Groups consecutive passes that share no written subresource and no subresource in two layouts into a **wave**, and issues the whole wave's barriers as **one batch** before its first pass, so the wave's passes run with no barrier between them. A batch is split only into `BY_REGION` and plain parts if both kinds are present, and inside a fused TBDR render pass on mobile the barriers go into `VkSubpassDependency`. There is no limit on how many barriers a batch holds.
    - Execution-only WAR (`srcAccessMask = 0, dstAccessMask = 0`) ensures writers wait for prior readers to finish executing without unnecessary cache flushes/invalidates.
    - `VK_IMAGE_CREATE_ALIAS_BIT` aliasing barriers only emit transitions from `UNDEFINED` on first use in a pass interval when a different image owned that memory slot earlier.
    - Validation/debug utils labels (`vkCmdBeginDebugUtilsLabelEXT`) and timestamp queries only run when `g->debug_utils` / `gpu_profile(g, true)` are enabled.

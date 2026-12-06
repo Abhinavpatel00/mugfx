@@ -5848,6 +5848,11 @@ uint32_t gpu_image_mips(const Gpu *g, Image img) {
     const ImageSlot *s = &g->images[img.index];
     return s->generation == img.gen && s->mips ? s->mips : 1u;
 }
+uint32_t gpu_image_layers(const Gpu *g, Image img) {
+    if (!g || !img.index || img.index >= IMAGE_CAPACITY) return 1u;
+    const ImageSlot *s = &g->images[img.index];
+    return s->generation == img.gen && s->layers ? s->layers : 1u;
+}
 void gpu_image_sync_state(const Gpu *g, Image img, uint32_t mip, VkImageLayout *layout,
                           VkPipelineStageFlags2 *stages, VkAccessFlags2 *access, bool *written) {
     if (!g || !img.index || img.index >= IMAGE_CAPACITY) return;
@@ -6170,6 +6175,20 @@ static void emit_explicit_barriers_mobile(GpuCmd *cmd,
             .pImageMemoryBarriers     = vk_imgs[bucket],
         };
         gpu_cmd_barrier(cmd, &dep);
+    }
+}
+
+void gpu_cmd_barriers(GpuCmd *cmd, const GpuImgBarrier *imgs, uint32_t img_count,
+                      const GpuBufBarrier *bufs, uint32_t buf_count) {
+    if (!cmd || cmd->failed || cmd->active_subpass) return;
+    /* emit_explicit_barriers_mobile works on fixed arrays; feed it in chunks.
+     * Chunks are recorded back to back with no work between them. */
+    while (img_count || buf_count) {
+        uint32_t ni = MU_MIN(img_count, (uint32_t)MAX_IMAGE_USES);
+        uint32_t nb = MU_MIN(buf_count, (uint32_t)MAX_BUFFER_USES);
+        emit_explicit_barriers_mobile(cmd, imgs, ni, bufs, nb);
+        imgs += ni; img_count -= ni;
+        bufs += nb; buf_count -= nb;
     }
 }
 

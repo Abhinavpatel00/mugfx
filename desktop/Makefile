@@ -59,10 +59,10 @@ GLFW_OBJ := $(GLFW_SRC:%=build/glfw/%.o)
 
 all: toon
 
-toon: build/main.o build/platform.o build/vk.o build/mu.o $(GLFW_OBJ)
+toon: build/main.o build/platform.o build/fg.o build/vk.o build/mu.o $(GLFW_OBJ)
 	$(CC) $^ -o $@ $(LIBS)
 
-smoke: build/smoke.o build/vk.o build/mu.o
+smoke: build/smoke.o build/fg.o build/vk.o build/mu.o
 	$(CC) $^ -o $@ $(LIBS)
 
 fg_test: build/fg_test.o build/fg.o build/vk.o build/mu.o

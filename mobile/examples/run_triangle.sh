@@ -13,5 +13,5 @@ cc -O2 -g -std=c11 -Wall -Wextra -Werror \
     vk_mobile.c fg_mobile.c examples/triangle.c \
     -o "$tmp/triangle_mobile" -lvulkan -lglfw -lm
 
-VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT \
+VK_LAYER_VALIDATE_SYNC=1 \
     "$tmp/triangle_mobile" "$tmp/vs.spv" "$tmp/fs.spv" --validation --frames "${1:-10}"

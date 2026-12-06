@@ -8,7 +8,7 @@
 #include "../../mu_lib/mu/mu_shapes.h"
 
 #define MU_ESCAPE /* gpu_raw_device, pass_raw_cmd */
-#include "../vk.h"
+#include "../fg.h"
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "../external/glfw/deps/stb_image_write.h"
@@ -30,6 +30,134 @@ PUSH(SmokePush,
     uint32_t storage_id;
     float    time;
 );
+
+typedef struct SmokeDrawCtx {
+    Pipe      pipe;
+    DrawState state;
+    bool      use_state;
+    SmokePush push;
+} SmokeDrawCtx;
+
+typedef struct SmokeDispatchCtx {
+    SmokePush push;
+    uint32_t  gx, gy, gz;
+} SmokeDispatchCtx;
+
+typedef struct SmokeOverCtx {
+    Pipe      pipe;
+    SmokePush push;
+    bool      scoped;
+} SmokeOverCtx;
+
+typedef struct SmokePatternCtx {
+    SmokePush push;
+    bool      indirect;
+    Range     args;
+    uint32_t  groups[3];
+    uint32_t *errors;
+} SmokePatternCtx;
+
+typedef struct SmokeDepthCtx {
+    Pipe      pipe;
+    DrawState state;
+    SmokePush push;
+    uint32_t  indices;
+} SmokeDepthCtx;
+
+typedef struct SmokeSceneCtx {
+    Pipe      pipe_scene, pipe_tint;
+    SmokePush push;
+    uint32_t  cube_indices;
+    Range     arguments, counter;
+} SmokeSceneCtx;
+
+typedef struct SmokeClipCtx {
+    Pipe      pipe_blit, pipe_tint;
+    SmokePush push;
+    uint32_t  clip_size;
+    uint32_t  frame;
+} SmokeClipCtx;
+
+static void rec_draw(Pass *p, void *u) {
+    const SmokeDrawCtx *c = (const SmokeDrawCtx *)u;
+    bind_pipe(p, c->pipe);
+    if (c->use_state) set_state(p, c->state);
+    draw(p, BYTE_SPAN(c->push), 3, 1);
+}
+
+static void rec_dispatch(Pass *p, void *u) {
+    const SmokeDispatchCtx *c = (const SmokeDispatchCtx *)u;
+    dispatch(p, BYTE_SPAN(c->push), c->gx, c->gy, c->gz);
+}
+
+static void rec_noop(Pass *p, void *u) { (void)p; (void)u; }
+
+static void rec_over(Pass *p, void *u) {
+    const SmokeOverCtx *c = (const SmokeOverCtx *)u;
+    bind_pipe(p, c->pipe);
+    if (c->scoped) pass_scope(p, "over");
+    draw(p, BYTE_SPAN(c->push), 3, 1);
+}
+
+static void rec_pattern(Pass *p, void *u) {
+    const SmokePatternCtx *c = (const SmokePatternCtx *)u;
+    pass_note(p, (PassNote){ .workgroup = { 8, 8, 1 }, .tile_size = 8 });
+    pass_scope(p, "dispatch");
+    if (c->indirect) dispatch_indirect(p, BYTE_SPAN(c->push), c->args);
+    else dispatch(p, BYTE_SPAN(c->push), c->groups[0], c->groups[1], c->groups[2]);
+    *c->errors += pass_raw_cmd(p) == VK_NULL_HANDLE;
+}
+
+static void rec_depth_only(Pass *p, void *u) {
+    const SmokeDepthCtx *c = (const SmokeDepthCtx *)u;
+    bind_pipe(p, c->pipe);
+    set_state(p, c->state);
+    draw_indexed(p, BYTE_SPAN(c->push), c->indices, 1);
+}
+
+static void rec_scene(Pass *p, void *u) {
+    const SmokeSceneCtx *c = (const SmokeSceneCtx *)u;
+    bind_pipe(p, c->pipe_scene);
+    set_state(p, draw_state_opaque(SC_4, CULL_BACK));
+    pass_scope(p, "cubes");
+    draw_indexed(p, BYTE_SPAN(c->push), c->cube_indices, 1);
+    set_state(p, draw_state_opaque(SC_4, CULL_BACK));
+    draw_indirect_count(p, BYTE_SPAN(c->push), c->arguments, c->counter, 1, 0);
+    draw_indirect(p, BYTE_SPAN(c->push), c->arguments, 1, 0);
+    pass_scope(p, "tint");
+    bind_pipe(p, c->pipe_tint);
+    set_state(p, draw_state_alpha(SC_4, CULL_NONE));
+    draw(p, BYTE_SPAN(c->push), 3, 1);
+}
+
+static void rec_clip(Pass *p, void *u) {
+    const SmokeClipCtx *c = (const SmokeClipCtx *)u;
+    bind_pipe(p, c->pipe_blit);
+    for (uint32_t i = 0; i < MAX_PROFILE_SCOPES + 6 && c->frame == 2; ++i)
+        pass_scope(p, "many");
+    set_viewport(p, 8.0f, 4.0f, 32.0f, 16.0f);
+    draw(p, BYTE_SPAN(c->push), 3, 1);
+    set_viewport(p, 0.0f, 0.0f, (float)c->clip_size, (float)c->clip_size);
+    set_scissor(p, 44, 40, 100, 100);
+    draw(p, BYTE_SPAN(c->push), 3, 1);
+    set_scissor(p, -5, -5, 9, 9);
+    draw(p, BYTE_SPAN(c->push), 3, 1);
+    set_scissor(p, -9, -9, 13, 13);
+    draw(p, BYTE_SPAN(c->push), 3, 1);
+    set_scissor(p, 20, 20, 0, 0);
+    draw(p, BYTE_SPAN(c->push), 3, 1);
+    set_state(p, draw_state_alpha(SC_1, CULL_NONE));
+    draw(p, BYTE_SPAN(c->push), 3, 1);
+    bind_pipe(p, c->pipe_tint);
+    draw(p, BYTE_SPAN(c->push), 3, 1);
+}
+
+static void rec_blit_final(Pass *p, void *u) {
+    const SmokeDrawCtx *c = (const SmokeDrawCtx *)u;
+    bind_pipe(p, c->pipe);
+    pass_note(p, (PassNote){ .samples = 1, .effective_samples = 1 });
+    draw(p, BYTE_SPAN(c->push), 3, 1);
+}
 
 int main(void)
 {
@@ -62,7 +190,7 @@ int main(void)
     Upload    *upload;
     Readback  *shot = NULL, *bytes_back;
     SmokePush  push;
-    Pass      *pass;
+    Fg        *fg = fg_create(g);
     mu_mat4    view, proj;
     Instance  *instance_data;
     static uint8_t  pixels[W * H * 4];
@@ -192,10 +320,19 @@ int main(void)
     memset(&push, 0, sizeof push);
     push.texture_id = image_sub_sampled_id(g, SUB_MIP(chain, 0, 1));
     push.sampler_id = sampler_id(g, nearest);
-    pass = begin_pass(g, &(PassDesc){ .name = "mip", .pipe = pipe_blit, .colors = { attach_sub(SUB_MIP(chain, 1, 1), DONT_CARE, STORE) }, .color_count = 1,
-                                      .images = { use_image(SUB_MIP(chain, 0, 1), ACC_READ, IMAGE_SAMPLED) }, .image_count = 1 });
-    draw(pass, BYTE_SPAN(push), 3, 1);
-    end_pass(pass);
+    {
+        fg_begin(fg);
+        FgImage fg_chain = fg_import_image(fg, chain, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, false);
+        SmokeDrawCtx mip_ctx = { .pipe = pipe_blit, .push = push };
+        fg_add_pass(fg, &(FgPassDesc){
+            .name = "mip", .width = 2, .height = 2,
+            .colors = { { .image = fg_chain, .mip = 1, .load = DONT_CARE } },
+            .color_count = 1,
+            .images = { { .image = fg_chain, .access = FG_READ_SAMPLED, .stages = STAGE_FRAGMENT, .mip = 0, .mip_count = 1 } },
+            .image_count = 1, .record = rec_draw, .user = &mip_ctx, .has_side_effects = true
+        });
+        fg_execute(fg, NULL);
+    }
     bytes_back = readback_image(g, SUB_MIP(chain, 1, 1), (DataSpan){ texel_back, 16 });
     readback_ready(g, bytes_back, true);
     readback_release(g, bytes_back);
@@ -218,9 +355,17 @@ int main(void)
     upload_end(g, upload);
     memset(&push, 0, sizeof push);
     push.storage_id = image_sub_storage_id(g, SUB_MIP(levels, 1, 1));
-    pass = begin_pass(g, &(PassDesc){ .name = "level", .kind = PASS_COMPUTE, .pipe = pipe_pattern, .images = { use_image(SUB_MIP(levels, 1, 1), ACC_WRITE, IMAGE_STORAGE) }, .image_count = 1 });
-    dispatch(pass, BYTE_SPAN(push), LEVEL_SIZE / 16, LEVEL_SIZE / 16, 1);
-    end_pass(pass);
+    {
+        fg_begin(fg);
+        FgImage fg_lvl = fg_import_image(fg, levels, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, false);
+        SmokeDispatchCtx lvl_ctx = { .push = push, .gx = LEVEL_SIZE / 16, .gy = LEVEL_SIZE / 16, .gz = 1 };
+        fg_add_pass(fg, &(FgPassDesc){
+            .name = "level", .kind = PASS_COMPUTE, .pipe = pipe_pattern,
+            .images = { { .image = fg_lvl, .access = FG_WRITE_STORAGE, .stages = STAGE_COMPUTE, .mip = 1, .mip_count = 1 } },
+            .image_count = 1, .record = rec_dispatch, .user = &lvl_ctx, .has_side_effects = true
+        });
+        fg_execute(fg, NULL);
+    }
     bytes_back = readback_image(g, SUB_MIP(levels, 1, 1), (DataSpan){ level_back, LEVEL_SIZE * LEVEL_SIZE });
     readback_ready(g, bytes_back, true);
     readback_release(g, bytes_back);
@@ -250,14 +395,29 @@ int main(void)
     memset(&push, 0, sizeof push);
     push.texture_id = image_sampled_id(g, quad);
     push.sampler_id = sampler_id(g, nearest);
-    pass = begin_pass(g, &(PassDesc){ .name = "follow", .pipe = pipe_blit, .colors = { attach_write(follow) }, .color_count = 1, .images = { use_sampled(quad) }, .image_count = 1 });
-    draw(pass, BYTE_SPAN(push), 3, 1);
-    end_pass(pass);
-    /* nothing is drawn: the two clears are the test, and one pass takes both targets only if both are one pixel */
-    pass = begin_pass(g, &(PassDesc){ .name = "follow small", .color_count = 2,
-                                      .colors = { { .image = SUB_MIP(follow_small, 5, 1), .load = CLEAR, .store = STORE, .clear = { 0.2f, 0.4f, 0.6f, 1.0f } },
-                                                  { .image = SUB(follow_dot), .load = CLEAR, .store = STORE, .clear = { 0.6f, 0.4f, 0.2f, 1.0f } } } });
-    end_pass(pass);
+    {
+        fg_begin(fg);
+        FgImage fg_q = fg_import_image(fg, quad, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false);
+        FgImage fg_f = fg_import_image(fg, follow, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, false);
+        FgImage fg_fs = fg_import_image(fg, follow_small, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false);
+        FgImage fg_fd = fg_import_image(fg, follow_dot, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false);
+        SmokeDrawCtx f_ctx = { .pipe = pipe_blit, .push = push };
+        fg_add_pass(fg, &(FgPassDesc){
+            .name = "follow", .width = W, .height = H,
+            .colors = { { .image = fg_f, .load = DONT_CARE } }, .color_count = 1,
+            .images = { { .image = fg_q, .access = FG_READ_SAMPLED, .stages = STAGE_FRAGMENT } }, .image_count = 1,
+            .record = rec_draw, .user = &f_ctx, .has_side_effects = true
+        });
+        fg_add_pass(fg, &(FgPassDesc){
+            .name = "follow small", .width = 1, .height = 1,
+            .colors = {
+                { .image = fg_fs, .mip = 5, .load = CLEAR, .clear = { 0.2f, 0.4f, 0.6f, 1.0f } },
+                { .image = fg_fd, .load = CLEAR, .clear = { 0.6f, 0.4f, 0.2f, 1.0f } }
+            },
+            .color_count = 2, .record = rec_noop, .has_side_effects = true
+        });
+        fg_execute(fg, NULL);
+    }
     follow_ids[0] = image_sampled_id(g, follow);
     follow_ids[1] = image_sub_sampled_id(g, SUB_MIP(follow_small, 5, 1));
     errors       += image_sub_sampled_id(g, SUB_MIP(follow_small, 0, 6)) != image_sampled_id(g, follow_small);
@@ -287,13 +447,22 @@ int main(void)
     push.texture_id = image_sampled_id(g, quad);
     push.sampler_id = sampler_id(g, nearest);
     frame_begin(g);
-    for (i = 0; i < MAX_PASSES + 6; ++i)
     {
-        pass = begin_pass(g, &(PassDesc){ .name = "over", .pipe = pipe_blit, .colors = { attach_write(clip) }, .color_count = 1, .images = { use_sampled(quad) }, .image_count = 1 });
-        if (i >= MAX_PASSES - 2)
-            pass_scope(pass, "over");
-        draw(pass, BYTE_SPAN(push), 3, 1);
-        end_pass(pass);
+        fg_begin(fg);
+        FgImage fg_q = fg_import_image(fg, quad, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false);
+        FgImage fg_c = fg_import_image(fg, clip, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, false);
+        SmokeOverCtx over_ctx[MAX_PASSES + 6];
+        for (i = 0; i < MAX_PASSES + 6; ++i)
+        {
+            over_ctx[i] = (SmokeOverCtx){ .pipe = pipe_blit, .push = push, .scoped = i >= MAX_PASSES - 2 };
+            fg_add_pass(fg, &(FgPassDesc){
+                .name = "over", .width = CLIP_SIZE, .height = CLIP_SIZE,
+                .colors = { { .image = fg_c, .load = DONT_CARE } }, .color_count = 1,
+                .images = { { .image = fg_q, .access = FG_READ_SAMPLED, .stages = STAGE_FRAGMENT } }, .image_count = 1,
+                .record = rec_over, .user = &over_ctx[i], .has_side_effects = true
+            });
+        }
+        fg_execute(fg, NULL);
     }
     frame_end(g);
     gpu_wait_idle(g);
@@ -329,95 +498,104 @@ int main(void)
         push.sampler_id    = sampler_id(g, linear);
         push.storage_id    = image_storage_id(g, pattern);
 
+        fg_begin(fg);
+        FgImage  fg_pat  = fg_import_image(fg, pattern, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false);
+        FgImage  fg_shd  = fg_import_image(fg, shadow, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, true);
+        FgImage  fg_dr   = fg_import_image(fg, depth_read, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, false);
+        FgImage  fg_dv   = fg_import_image(fg, depth_view, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, false);
+        FgImage  fg_msaa = fg_import_image(fg, msaa, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, false);
+        FgImage  fg_col  = fg_import_image(fg, color, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false);
+        FgImage  fg_dep  = fg_import_image(fg, depth, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, true);
+        FgImage  fg_quad = fg_import_image(fg, quad, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false);
+        FgImage  fg_clip = fg_import_image(fg, clip, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, false);
+        FgImage  fg_out  = fg_import_image(fg, frame_image(g), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, false);
+        FgBuffer fg_darg = fg_import_buffer(fg, dispatch_arguments, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0);
+        FgBuffer fg_arg  = fg_import_buffer(fg, arguments.buffer, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0);
+        FgBuffer fg_cnt  = fg_import_buffer(fg, counter.buffer, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0);
+
         /* the same 8x8 groups, from the argument buffer on odd frames */
-        pass = begin_pass(g, &(PassDesc){ .name = "pattern", .kind = PASS_COMPUTE, .pipe = pipe_pattern, .images = { use_storage(pattern) }, .image_count = 1,
-                                          .buffers = { use_read(RANGE(dispatch_arguments, sizeof groups)) }, .buffer_count = 1 });
-        pass_note(pass, (PassNote){ .workgroup = { 8, 8, 1 }, .tile_size = 8 }); /* what cs_pattern is, said next to its time */
-        pass_scope(pass, "dispatch"); /* a scope in a compute pass */
-        if (frame & 1)
-            dispatch_indirect(pass, BYTE_SPAN(push), RANGE(dispatch_arguments, sizeof groups));
-        else
-            dispatch(pass, BYTE_SPAN(push), groups[0], groups[1], groups[2]);
-        errors += pass_raw_cmd(pass) == VK_NULL_HANDLE;
-        end_pass(pass);
+        SmokePatternCtx pat_ctx = {
+            .push = push, .indirect = (frame & 1) != 0,
+            .args = RANGE(dispatch_arguments, sizeof groups),
+            .groups = { groups[0], groups[1], groups[2] }, .errors = &errors
+        };
+        fg_add_pass(fg, &(FgPassDesc){
+            .name = "pattern", .kind = PASS_COMPUTE, .pipe = pipe_pattern,
+            .images = { { .image = fg_pat, .access = FG_WRITE_STORAGE, .stages = STAGE_COMPUTE } }, .image_count = 1,
+            .buffers = { { .buffer = fg_darg, .access = FG_READ_INDIRECT } }, .buffer_count = 1,
+            .record = rec_pattern, .user = &pat_ctx, .has_side_effects = true
+        });
 
         /* depth only: the left cube into a depth image, no colour and no fragment shader */
-        pass = begin_pass(g, &(PassDesc){ .name = "depth only", .pipe = pipe_depth, .state = draw_state_depth(SC_1), .depth = attach_clear_depth(shadow, 0.0f), .has_depth = true });
-        draw_indexed(pass, BYTE_SPAN(push), cube.ntriangles * 3, 1);
-        end_pass(pass);
+        SmokeDepthCtx depth_ctx = {
+            .pipe = pipe_depth, .state = draw_state_depth(SC_1), .push = push, .indices = cube.ntriangles * 3
+        };
+        fg_add_pass(fg, &(FgPassDesc){
+            .name = "depth only", .width = DEPTH_SIZE, .height = DEPTH_SIZE,
+            .depth = { .image = fg_shd, .load = CLEAR, .clear = { 0.0f, 0, 0, 0 } }, .has_depth = true,
+            .record = rec_depth_only, .user = &depth_ctx, .has_side_effects = true
+        });
 
-        /* That depth, tested against and sampled in one pass. The triangle is at depth 0, the clear value, so
-         * LESS passes where the cube is and nowhere else; there it writes the depth it samples. The state asks
-         * for depth writes, and a read-only attachment does not take them: the next pass still finds the cube. */
+        /* depth read */
         push.texture_id = image_sampled_id(g, shadow);
         push.sampler_id = sampler_id(g, nearest);
-        pass = begin_pass(g, &(PassDesc){ .name = "depth read", .pipe = pipe_blit, .state = { .depth_compare = CMP_LESS, .depth_write = 1, .write_mask = 0xffff },
-                                          .colors = { attach_clear(depth_read, 0.25f, 0.5f, 0.75f, 1.0f) }, .color_count = 1, .depth = attach_depth_read(shadow), .has_depth = true,
-                                          .images = { use_sampled(shadow) }, .image_count = 1 });
-        draw(pass, BYTE_SPAN(push), 3, 1);
-        end_pass(pass);
+        SmokeDrawCtx dread_ctx = {
+            .pipe = pipe_blit, .state = { .depth_compare = CMP_LESS, .depth_write = 1, .write_mask = 0xffff },
+            .use_state = true, .push = push
+        };
+        fg_add_pass(fg, &(FgPassDesc){
+            .name = "depth read", .width = DEPTH_SIZE, .height = DEPTH_SIZE,
+            .colors = { { .image = fg_dr, .load = CLEAR, .clear = { 0.25f, 0.5f, 0.75f, 1.0f } } }, .color_count = 1,
+            .depth = { .image = fg_shd, .load = LOAD, .read_only = true }, .has_depth = true,
+            .images = { { .image = fg_shd, .access = FG_READ_SAMPLED, .stages = STAGE_FRAGMENT } }, .image_count = 1,
+            .record = rec_draw, .user = &dread_ctx, .has_side_effects = true
+        });
 
-        /* that depth, sampled, into something a readback can look at */
-        pass = begin_pass(g, &(PassDesc){ .name = "depth view", .pipe = pipe_blit, .colors = { attach_write(depth_view) }, .color_count = 1, .images = { use_sampled(shadow) }, .image_count = 1 });
-        draw(pass, BYTE_SPAN(push), 3, 1);
-        end_pass(pass);
+        /* depth view */
+        SmokeDrawCtx dview_ctx = { .pipe = pipe_blit, .push = push };
+        fg_add_pass(fg, &(FgPassDesc){
+            .name = "depth view", .width = DEPTH_SIZE, .height = DEPTH_SIZE,
+            .colors = { { .image = fg_dv, .load = DONT_CARE } }, .color_count = 1,
+            .images = { { .image = fg_shd, .access = FG_READ_SAMPLED, .stages = STAGE_FRAGMENT } }, .image_count = 1,
+            .record = rec_draw, .user = &dview_ctx, .has_side_effects = true
+        });
+
         push.texture_id = image_sampled_id(g, pattern);
         push.sampler_id = sampler_id(g, linear);
-
-        pass = begin_pass(g, &(PassDesc){
-            .name        = "scene",
-            .pipe        = pipe_scene,
-            .state       = draw_state_opaque(SC_4, CULL_BACK),
-            .colors      = { { .image = SUB(msaa), .load = CLEAR, .store = STORE_DISCARD, .clear = { 0.05f, 0.07f, 0.12f, 1.0f }, .resolve = SUB(color) } },
-            .color_count = 1,
-            .depth       = { .image = SUB(depth), .load = CLEAR, .store = STORE_DISCARD },
-            .has_depth   = true,
-            .images      = { use_sampled(pattern) },
-            .image_count = 1,
-            .buffers     = { use_read(arguments), use_read(counter) },
-            .buffer_count = 2,
+        SmokeSceneCtx scene_ctx = {
+            .pipe_scene = pipe_scene, .pipe_tint = pipe_tint, .push = push,
+            .cube_indices = cube.ntriangles * 3, .arguments = arguments, .counter = counter
+        };
+        fg_add_pass(fg, &(FgPassDesc){
+            .name = "scene", .width = W, .height = H,
+            .colors = { { .image = fg_msaa, .load = CLEAR, .clear = { 0.05f, 0.07f, 0.12f, 1.0f }, .resolve = fg_col } }, .color_count = 1,
+            .depth = { .image = fg_dep, .load = CLEAR }, .has_depth = true,
+            .images = { { .image = fg_pat, .access = FG_READ_SAMPLED, .stages = STAGE_FRAGMENT } }, .image_count = 1,
+            .buffers = { { .buffer = fg_arg, .access = FG_READ_INDIRECT }, { .buffer = fg_cnt, .access = FG_READ_INDIRECT } }, .buffer_count = 2,
+            .record = rec_scene, .user = &scene_ctx, .has_side_effects = true
         });
-        pass_scope(pass, "cubes"); /* the pass in two parts: the three cube draws, then the blended triangle */
-        draw_indexed(pass, BYTE_SPAN(push), cube.ntriangles * 3, 1);         /* left cube only */
-        set_state(pass, draw_state_opaque(SC_4, CULL_BACK));                  /* the state it has: nothing is emitted, the run goes on */
-        draw_indirect_count(pass, BYTE_SPAN(push), arguments, counter, 1, 0); /* both cubes */
-        draw_indirect(pass, BYTE_SPAN(push), arguments, 1, 0);
-        pass_scope(pass, "tint");
-        bind_pipe(pass, pipe_tint); /* another fragment shader, mid-pass, blended */
-        set_state(pass, draw_state_alpha(SC_4, CULL_NONE));
-        draw(pass, BYTE_SPAN(push), 3, 1);
-        end_pass(pass);
 
-        /* viewport and scissor: the 2x2 source drawn small, then twice through a scissor that the pass has to cut down */
         push.texture_id = image_sampled_id(g, quad);
         push.sampler_id = sampler_id(g, nearest);
-        pass = begin_pass(g, &(PassDesc){ .name = "clip", .pipe = pipe_blit, .colors = { attach_clear(clip, 0.0f, 0.0f, 0.0f, 1.0f) }, .color_count = 1, .images = { use_sampled(quad) }, .image_count = 1 });
-        /* one frame opens more scopes than a frame keeps: the calls beyond that do nothing */
-        for (i = 0; i < MAX_PROFILE_SCOPES + 6 && frame == 2; ++i)
-            pass_scope(pass, "many");
-        set_viewport(pass, 8.0f, 4.0f, 32.0f, 16.0f);
-        draw(pass, BYTE_SPAN(push), 3, 1);
-        set_viewport(pass, 0.0f, 0.0f, CLIP_SIZE, CLIP_SIZE);
-        set_scissor(pass, 44, 40, 100, 100); /* ends outside: the corner from (44,40) is left */
-        draw(pass, BYTE_SPAN(push), 3, 1);
-        set_scissor(pass, -5, -5, 9, 9); /* begins outside: the 4x4 corner is left */
-        draw(pass, BYTE_SPAN(push), 3, 1);
-        set_scissor(pass, -9, -9, 13, 13); /* another way to say that corner: nothing is emitted, the run goes on */
-        draw(pass, BYTE_SPAN(push), 3, 1);
-        /* An empty scissor: the next three draws leave no pixel and only count. Each follows one change, and each change starts a run. */
-        set_scissor(pass, 20, 20, 0, 0);
-        draw(pass, BYTE_SPAN(push), 3, 1);
-        set_state(pass, draw_state_alpha(SC_1, CULL_NONE)); /* the state alone */
-        draw(pass, BYTE_SPAN(push), 3, 1);
-        bind_pipe(pass, pipe_tint); /* the pipeline alone */
-        draw(pass, BYTE_SPAN(push), 3, 1);
-        end_pass(pass);
+        SmokeClipCtx clip_ctx = {
+            .pipe_blit = pipe_blit, .pipe_tint = pipe_tint, .push = push, .clip_size = CLIP_SIZE, .frame = frame
+        };
+        fg_add_pass(fg, &(FgPassDesc){
+            .name = "clip", .width = CLIP_SIZE, .height = CLIP_SIZE,
+            .colors = { { .image = fg_clip, .load = CLEAR, .clear = { 0.0f, 0.0f, 0.0f, 1.0f } } }, .color_count = 1,
+            .images = { { .image = fg_quad, .access = FG_READ_SAMPLED, .stages = STAGE_FRAGMENT } }, .image_count = 1,
+            .record = rec_clip, .user = &clip_ctx, .has_side_effects = true
+        });
 
         push.texture_id = image_sampled_id(g, color);
-        pass = begin_pass(g, &(PassDesc){ .name = "blit", .pipe = pipe_blit, .colors = { attach_write(frame_image(g)) }, .color_count = 1, .images = { use_sampled(color) }, .image_count = 1 });
-        pass_note(pass, (PassNote){ .samples = 1, .effective_samples = 1 });
-        draw(pass, BYTE_SPAN(push), 3, 1);
-        end_pass(pass);
+        SmokeDrawCtx blit_ctx = { .pipe = pipe_blit, .push = push };
+        fg_add_pass(fg, &(FgPassDesc){
+            .name = "blit", .width = W, .height = H,
+            .colors = { { .image = fg_out, .load = DONT_CARE } }, .color_count = 1,
+            .images = { { .image = fg_col, .access = FG_READ_SAMPLED, .stages = STAGE_FRAGMENT } }, .image_count = 1,
+            .record = rec_blit_final, .user = &blit_ctx, .has_side_effects = true
+        });
+        fg_execute(fg, NULL);
 
         shot = frame == FRAMES - 1 ? readback_image(g, SUB(frame_image(g)), (DataSpan){ pixels, sizeof pixels }) : NULL;
         frame_end(g);
@@ -516,6 +694,7 @@ int main(void)
     pipe_destroy(g, pipe_blit);
     pipe_destroy(g, pipe_pattern);
     mu_shape_free(&cube);
+    fg_destroy(fg);
     printf("%s (%u errors)%s%s\n", errors ? "FAILED" : "OK", errors, gpu_error(g)[0] ? ": " : "", gpu_error(g));
     gpu_destroy(g);
     return errors != 0;

@@ -99,12 +99,12 @@ int main(int argc, char **argv) {
     assert(frame_stats(g).waits.upload_fence_calls==prior_waits+2);
     assert(frees==pending_frees && buffer_destroys==pending_destroys);
     // A consuming pass is submitted before waiting on the ticket.
-    PassDesc d={.kind=PASS_COMPUTE,.pipe=pipe,.buffer_count=1,
-        .buffers={use_storage_buffer(all,ACC_RW,STAGE_COMPUTE)}};
-    Pass *p=begin_pass(g,&d); assert(p);
+    GpuCmd *cmd=gpu_cmd_begin(g); assert(cmd);
+    Pass *p=gpu_cmd_begin_compute(cmd,pipe); assert(p);
     assert(!HANDLE_VALID(upload_buffer_async(g,small,values)));
     bind_storage_buffer(p,all);
-    uint32_t mode=0; dispatch(p,BYTE_SPAN(mode),1,1,1); end_pass(p);
+    uint32_t mode=0; dispatch(p,BYTE_SPAN(mode),1,1,1); gpu_cmd_end_compute(cmd,p);
+    assert(gpu_cmd_end_and_submit(g,cmd));
     assert(upload_ticket_wait(g,t,UINT64_MAX)==UPLOAD_TICKET_COMPLETE);
     assert(upload_ticket_poll(g,t)==UPLOAD_TICKET_COMPLETE);
     assert(upload_ticket_release(g,t)); assert(upload_ticket_poll(g,t)==UPLOAD_TICKET_ERROR);

@@ -7,6 +7,7 @@ desktop/a.out
 desktop/toon
 desktop/toon_shot.png
 desktop/tests/smoke.png
+mobile/build/
 mobile/*.o
 mobile/*.a
 mobile/pc_test
@@ -31,6 +32,7 @@ mesa/
 .sudo_as_admin_successful
 
 # mui build outputs
+mui/build/
 mui/gallery
 mui/libmui.a
 mui/test_mui

@@ -22,12 +22,6 @@ static DataSpan load_spv(const char *path) {
     return (DataSpan){ buf, (size_t)sz };
 }
 
-static void record_triangle(Pass *p, void *user) {
-    Pipe pipe = *(const Pipe *)user;
-    bind_pipe(p, pipe);
-    draw(p, (DataSpan){0}, 3, 1);
-}
-
 int main(int argc, char **argv) {
     const char *vs_path = argc > 1 ? argv[1] : "triangle.vert.spv";
     const char *fs_path = argc > 2 ? argv[2] : "triangle.frag.spv";
@@ -98,27 +92,16 @@ int main(int argc, char **argv) {
         Image swap_img = frame_image(g);
 
         fg_begin(fg);
-        FgImage fg_swap = fg_import_image(fg, swap_img,
-                                          VK_IMAGE_LAYOUT_UNDEFINED,
-                                          VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                                          false);
-        fg_add_pass(fg, &(FgPassDesc){
-            .name = "triangle",
-            .graphics = true,
-            .width = width,
-            .height = height,
-            .color_count = 1,
-            .colors = { {
-                .image = fg_swap,
-                .load = VM_CLEAR,
-                .clear = { 0.08f, 0.09f, 0.12f, 1.0f }
-            } },
-            .record = record_triangle,
-            .user = &tri_pipe,
-            .has_side_effects = true
+        FgImage fg_swap = fg_import_swapchain(fg, swap_img);
+        Pass *p = fg_pass(fg, &(FgPassDesc){
+            .name   = "triangle",
+            .pipe   = tri_pipe,
+            .colors = { fg_attach_clear(fg_swap, 0.08f, 0.09f, 0.12f, 1.0f) },
         });
-        if (!fg_compile_and_execute(fg, &last_stats)) {
-            fprintf(stderr, "fg_compile_and_execute failed\n");
+        draw(p, SPAN_NIL, 3, 1);
+        pass_end(p);
+        if (!fg_execute(fg, &last_stats)) {
+            fprintf(stderr, "fg_execute failed\n");
             return 1;
         }
         frame_end(g);

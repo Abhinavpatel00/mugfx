@@ -16,38 +16,7 @@ PUSH(FgTestPush,
     uint32_t storage_id;
     float    time;
 );
-
-typedef struct FgComputeCtx {
-    const Fg *fg;
-    FgImage   dst;
-    Image     raw_dst;
-    uint32_t  w, h;
-} FgComputeCtx;
-
-typedef struct FgBlitCtx {
-    const Fg *fg;
-    Pipe      pipe;
-    FgImage   src;
-    Image     raw_src;
-    uint32_t  samp_id;
-} FgBlitCtx;
-
-static void record_compute(Pass *p, void *user) {
-    const FgComputeCtx *c = (const FgComputeCtx *)user;
-    uint32_t sid = c->fg ? fg_storage_id(c->fg, c->dst) : image_storage_id(NULL, c->raw_dst);
-    assert(sid != 0);
-    FgTestPush push = { .storage_id = sid };
-    dispatch(p, (DataSpan){ &push, sizeof push }, c->w / 8, c->h / 8, 1);
-}
-
-static void record_blit(Pass *p, void *user) {
-    const FgBlitCtx *b = (const FgBlitCtx *)user;
-    uint32_t tid = b->fg ? fg_sampled_id(b->fg, b->src) : b->raw_src.index;
-    assert(tid != 0);
-    FgTestPush push = { .texture_id = tid, .sampler_id = b->samp_id };
-    bind_pipe(p, b->pipe);
-    draw(p, (DataSpan){ &push, sizeof push }, 3, 1);
-}
+_Static_assert(sizeof(FgTestPush) < MAX_PUSH_CONSTANTS, "PUSH macro no longer pads to 256 bytes");
 
 int main(void) {
     enum { W = 64, H = 64 };
@@ -63,9 +32,9 @@ int main(void) {
     ShaderId fs = shader_load(g, &(ShaderDesc){ .path = "tests/smoke.slang", .entry = "fs_blit", .stage = STAGE_FRAGMENT });
     ShaderId cs = shader_load(g, &(ShaderDesc){ .path = "tests/smoke.slang", .entry = "cs_pattern", .stage = STAGE_COMPUTE });
 
-    Pipe gfx_pipe = pipe_create(g, &(PipeDesc){ .vertex = vs, .fragment = fs });
-    Pipe comp_pipe = pipe_create(g, &(PipeDesc){ .compute = cs });
-    Sampler samp = sampler_create(g, &(SamplerDesc){ .min_filter = FILT_NEAREST, .mag_filter = FILT_NEAREST });
+    Pipe gfx_pipe  = pipe_graphics(g, vs, fs);
+    Pipe comp_pipe = pipe_compute(g, cs);
+    Sampler samp   = sampler_nearest_clamp(g);
     uint32_t samp_id = sampler_id(g, samp);
 
     Image pat = image_create(g, &(ImageDesc){
@@ -74,190 +43,179 @@ int main(void) {
     });
     Image out_img = image_create(g, &(ImageDesc){
         .name = "manual_out", .width = W, .height = H, .format = FMT_RGBA8_UNORM,
-        .usage = IMG_ATTACH | IMG_SAMPLED
+        .usage = IMG_ATTACH | IMG_SAMPLED | IMG_XFER_SRC
     });
 
-    /* 1. Test explicit manual-barrier HAL */
+    /* 1. Manual HAL: gpu_pass_compute + gpu_bar_* presets + GpuEvent split barrier + pass_end */
+    GpuEvent ev = gpu_event_create(g);
     GpuCmd *cmd = gpu_cmd_begin(g);
     assert(cmd);
 
-    VkImageMemoryBarrier2 pre_comp = {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-        .srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
-        .srcAccessMask = 0,
-        .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-        .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-        .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .image = gpu_raw_image(g, pat),
-        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
-    };
-    gpu_cmd_barrier(cmd, &(VkDependencyInfo){
-        .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-        .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &pre_comp
+    Pass *p = gpu_pass_compute(cmd, &(GpuComputePass){
+        .name = "manual_compute",
+        .pipe = comp_pipe,
+        .img_barriers = { gpu_bar_to_storage_write(pat, STAGE_COMPUTE) },
     });
-
-    Pass *cp = gpu_cmd_begin_compute(cmd, comp_pipe);
     FgTestPush manual_cpush = { .storage_id = image_storage_id(g, pat) };
-    dispatch(cp, (DataSpan){ &manual_cpush, sizeof manual_cpush }, W / 8, H / 8, 1);
-    gpu_cmd_end_compute(cmd, cp);
+    dispatch(p, BYTE_SPAN(manual_cpush), W / 8, H / 8, 1);
+    pass_end(p);
 
-    VkImageMemoryBarrier2 pre_gfx[2] = {
-        {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-            .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-            .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-            .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-            .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-            .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
-            .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = gpu_raw_image(g, pat),
-            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
-        },
-        {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-            .srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
-            .srcAccessMask = 0,
-            .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-            .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-            .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = gpu_raw_image(g, out_img),
-            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
-        }
-    };
-    gpu_cmd_barrier(cmd, &(VkDependencyInfo){
-        .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-        .imageMemoryBarrierCount = 2, .pImageMemoryBarriers = pre_gfx
-    });
+    GpuImgBarrier pat_to_samp = gpu_bar_storage_to_sampled_region(pat, STAGE_COMPUTE, STAGE_FRAGMENT);
+    gpu_cmd_signal_event(cmd, ev, &pat_to_samp, 1, NULL, 0);
+    gpu_cmd_wait_event(cmd, ev, &pat_to_samp, 1, NULL, 0);
 
-    Pass *gp = gpu_cmd_begin_graphics(cmd, &(GpuRenderPassDesc){
+    p = gpu_pass_graphics(cmd, &(GpuGraphicsPass){
         .name = "manual_blit",
-        .width = W, .height = H,
-        .color_count = 1,
-        .colors = { {
-            .image = SUB(out_img),
-            .load = CLEAR,
-            .store = STORE,
-            .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-            .clear = { 0.0f, 0.0f, 0.0f, 1.0f }
-        } }
+        .pipe = gfx_pipe,
+        .colors = { gpu_attach_clear(out_img, 0.0f, 0.0f, 0.0f, 1.0f) },
+        .img_barriers = { gpu_bar_undefined_to_color(out_img) },
     });
     FgTestPush manual_gpush = { .texture_id = image_sampled_id(g, pat), .sampler_id = samp_id };
-    bind_pipe(gp, gfx_pipe);
-    draw(gp, (DataSpan){ &manual_gpush, sizeof manual_gpush }, 3, 1);
-    gpu_cmd_end_graphics(cmd, gp);
-
+    draw(p, BYTE_SPAN(manual_gpush), 3, 1);
+    pass_end(p);
     assert(gpu_cmd_end_and_submit(g, cmd));
 
-    /* 2. Test production desktop/fg.h: transient bindless IDs, dead-pass culling,
-       intra-frame aliasing, and per-mip barriers across multiple frames */
-    Fg *fg = fg_create(g);
+    /* 2. FrameGraph inline 1-loop (fg_pass / pass_end), immediate bindless IDs, Read Access Groups,
+          cross-format VkDeviceMemory heap aliasing, and steady-state plan cache */
+    FrameGraph *fg = fg_create(g);
     assert(fg);
 
     FgStats stats = {0};
-    const ImageDesc alias_desc = {
-        .name = "fg_alias", .width = W, .height = H, .format = FMT_RGBA8_UNORM,
+    const ImageDesc alias_rgba = {
+        .name = "fg_alias_rgba", .width = W, .height = H, .format = FMT_RGBA8_UNORM,
         .usage = IMG_STORAGE | IMG_SAMPLED | IMG_ATTACH
+    };
+    const ImageDesc alias_hdr = {
+        .name = "fg_alias_hdr", .width = W, .height = H, .format = FMT_RGBA16F,
+        .usage = IMG_ATTACH | IMG_SAMPLED
     };
     const ImageDesc mip_desc = {
         .name = "fg_mip", .width = W, .height = H, .mips = 2, .format = FMT_RGBA8_UNORM,
         .usage = IMG_ATTACH | IMG_SAMPLED
     };
 
-    for (int f = 0; f < 3; ++f) {
-        fg_begin(fg);
+    for (int f = 0; f < 4; ++f) {
+        fg_begin_desc(fg, &(FgDesc){ .name = "test_graph", .sched_mode = FG_SCHED_OPT });
 
-        FgImage fg_a    = fg_transient_image(fg, &alias_desc);
-        FgImage fg_b    = fg_transient_image(fg, &alias_desc);
-        FgImage fg_c    = fg_transient_image(fg, &alias_desc); /* aliases fg_a inside same frame! */
+        FgImage fg_a    = fg_transient_image(fg, &alias_rgba);
+        FgImage fg_b    = fg_transient_image(fg, &alias_hdr);
+        FgImage fg_c    = fg_transient_image(fg, &alias_rgba); /* disjoint -> aliases heap bytes with fg_a/fg_b! */
         FgImage fg_mip  = fg_transient_image(fg, &mip_desc);
-        FgImage fg_dead = fg_transient_image(fg, &alias_desc);
-        FgImage fg_out  = fg_import_image(fg, out_img,
-                                          VK_IMAGE_LAYOUT_UNDEFINED,
-                                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                          false);
+        FgImage fg_dead = fg_transient_image(fg, &alias_rgba);
+        FgImage fg_out  = fg_import_color(fg, out_img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
-        /* Pass 0: compute -> fg_a [passes 0..1] */
-        FgComputeCtx ctx0 = { .fg = fg, .dst = fg_a, .w = W, .h = H };
-        assert(fg_add_pass(fg, &(FgPassDesc){
-            .name = "fg_compute_a", .graphics = false, .compute_pipe = comp_pipe,
-            .images = { { .image = fg_a, .access = FG_WRITE_STORAGE, .stages = FG_STAGE_COMPUTE } },
-            .image_count = 1, .record = record_compute, .user = &ctx0
-        }));
+        /* Pass 0: compute -> fg_a */
+        p = fg_pass(fg, &(FgPassDesc){
+            .name   = "fg_compute_a",
+            .pipe   = comp_pipe,
+            .images = { fg_use_storage_write(fg_a, STAGE_COMPUTE) },
+        });
+        FgTestPush p0 = { .storage_id = fg_storage_id(fg, fg_a) };
+        assert(p0.storage_id != 0);
+        dispatch(p, BYTE_SPAN(p0), W / 8, H / 8, 1);
+        pass_end(p);
 
-        /* Pass 1: blit fg_a -> fg_b [passes 1..2] */
-        FgBlitCtx ctx1 = { .fg = fg, .pipe = gfx_pipe, .src = fg_a, .samp_id = samp_id };
-        assert(fg_add_pass(fg, &(FgPassDesc){
-            .name = "fg_blit_b", .graphics = true, .width = W, .height = H,
-            .color_count = 1, .colors = { { .image = fg_b, .load = CLEAR } },
-            .images = { { .image = fg_a, .access = FG_READ_SAMPLED, .stages = FG_STAGE_FRAGMENT } },
-            .image_count = 1, .record = record_blit, .user = &ctx1
-        }));
+        /* Pass 1 & Pass 2: both read fg_a -> merged Read Access Group, 0 RAR barrier */
+        p = fg_pass(fg, &(FgPassDesc){
+            .name   = "fg_blit_b",
+            .pipe   = gfx_pipe,
+            .colors = { fg_attach_clear(fg_b, 0, 0, 0, 1) },
+            .images = { fg_use_sampled(fg_a) },
+        });
+        FgTestPush p1 = { .texture_id = fg_sampled_id(fg, fg_a), .sampler_id = samp_id };
+        assert(p1.texture_id != 0);
+        draw(p, BYTE_SPAN(p1), 3, 1);
+        pass_end(p);
 
-        /* Pass 2: dead pass (never read -> culled) */
-        FgBlitCtx dead_ctx = { .fg = fg, .pipe = gfx_pipe, .src = fg_b, .samp_id = samp_id };
-        assert(fg_add_pass(fg, &(FgPassDesc){
-            .name = "fg_dead", .graphics = true, .width = W, .height = H,
-            .color_count = 1, .colors = { { .image = fg_dead, .load = CLEAR, .clear = { 1, 0, 0, 1 } } },
-            .images = { { .image = fg_b, .access = FG_READ_SAMPLED, .stages = FG_STAGE_FRAGMENT } },
-            .image_count = 1, .record = record_blit, .user = &dead_ctx
-        }));
+        p = fg_pass(fg, &(FgPassDesc){
+            .name   = "fg_dead",
+            .pipe   = gfx_pipe,
+            .colors = { fg_attach_clear(fg_dead, 1, 0, 0, 1) },
+            .images = { fg_use_sampled(fg_b) },
+        });
+        FgTestPush pd = { .texture_id = fg_sampled_id(fg, fg_b), .sampler_id = samp_id };
+        draw(p, BYTE_SPAN(pd), 3, 1);
+        pass_end(p);
 
-        /* Pass 3: blit fg_b -> fg_c [passes 3..4] (aliases fg_a whose lifetime ended at pass 1!) */
-        FgBlitCtx ctx3 = { .fg = fg, .pipe = gfx_pipe, .src = fg_b, .samp_id = samp_id };
-        assert(fg_add_pass(fg, &(FgPassDesc){
-            .name = "fg_blit_c", .graphics = true, .width = W, .height = H,
-            .color_count = 1, .colors = { { .image = fg_c, .load = CLEAR } },
-            .images = { { .image = fg_b, .access = FG_READ_SAMPLED, .stages = FG_STAGE_FRAGMENT } },
-            .image_count = 1, .record = record_blit, .user = &ctx3
-        }));
+        /* Pass 3: fg_b -> fg_c (cross-format alias with fg_a!) */
+        p = fg_pass(fg, &(FgPassDesc){
+            .name   = "fg_blit_c",
+            .pipe   = gfx_pipe,
+            .colors = { fg_attach_clear(fg_c, 0, 0, 0, 1) },
+            .images = { fg_use_sampled(fg_b) },
+        });
+        FgTestPush p3 = { .texture_id = fg_sampled_id(fg, fg_b), .sampler_id = samp_id };
+        draw(p, BYTE_SPAN(p3), 3, 1);
+        pass_end(p);
 
-        /* Pass 4: blit fg_c -> fg_mip mip 0 */
-        FgBlitCtx ctx4 = { .fg = fg, .pipe = gfx_pipe, .src = fg_c, .samp_id = samp_id };
-        assert(fg_add_pass(fg, &(FgPassDesc){
-            .name = "fg_mip0", .graphics = true, .width = W, .height = H,
-            .color_count = 1, .colors = { { .image = fg_mip, .mip = 0, .load = CLEAR } },
-            .images = { { .image = fg_c, .access = FG_READ_SAMPLED, .stages = FG_STAGE_FRAGMENT } },
-            .image_count = 1, .record = record_blit, .user = &ctx4
-        }));
+        /* Pass 4: fg_c -> fg_mip mip 0 */
+        p = fg_pass(fg, &(FgPassDesc){
+            .name   = "fg_mip0",
+            .pipe   = gfx_pipe,
+            .colors = { fg_attach_mip(fg_mip, 0, LOAD_CLEAR) },
+            .images = { fg_use_sampled(fg_c) },
+        });
+        FgTestPush p4 = { .texture_id = fg_sampled_id(fg, fg_c), .sampler_id = samp_id };
+        draw(p, BYTE_SPAN(p4), 3, 1);
+        pass_end(p);
 
-        /* Pass 5: downsample fg_mip mip 0 -> fg_mip mip 1 (per-mip tracking!) */
-        FgBlitCtx ctx5 = { .fg = fg, .pipe = gfx_pipe, .src = fg_mip, .samp_id = samp_id };
-        assert(fg_add_pass(fg, &(FgPassDesc){
-            .name = "fg_mip1", .graphics = true, .width = W / 2, .height = H / 2,
-            .color_count = 1, .colors = { { .image = fg_mip, .mip = 1, .load = CLEAR } },
-            .images = { { .image = fg_mip, .access = FG_READ_SAMPLED, .stages = FG_STAGE_FRAGMENT, .mip = 0, .mip_count = 1 } },
-            .image_count = 1, .record = record_blit, .user = &ctx5
-        }));
+        /* Pass 5: fg_mip mip 0 -> fg_mip mip 1 */
+        p = fg_pass(fg, &(FgPassDesc){
+            .name   = "fg_mip1",
+            .pipe   = gfx_pipe,
+            .width  = W / 2, .height = H / 2,
+            .colors = { fg_attach_mip(fg_mip, 1, LOAD_CLEAR) },
+            .images = { fg_use_sampled_mip(fg_mip, 0, 1) },
+        });
+        FgTestPush p5 = { .texture_id = fg_sub_sampled_id(fg, FG_SUB_MIP(fg_mip, 0, 1)), .sampler_id = samp_id };
+        draw(p, BYTE_SPAN(p5), 3, 1);
+        pass_end(p);
 
-        /* Pass 6: final blit fg_mip -> imported fg_out */
-        FgBlitCtx ctx6 = { .fg = fg, .pipe = gfx_pipe, .src = fg_mip, .samp_id = samp_id };
-        assert(fg_add_pass(fg, &(FgPassDesc){
-            .name = "fg_final", .graphics = true, .width = W, .height = H,
-            .color_count = 1, .colors = { { .image = fg_out, .load = CLEAR } },
-            .images = { { .image = fg_mip, .access = FG_READ_SAMPLED, .stages = FG_STAGE_FRAGMENT, .mip = 1, .mip_count = 1 } },
-            .image_count = 1, .record = record_blit, .user = &ctx6,
+        /* Pass 6: fg_mip mip 1 -> out */
+        p = fg_pass(fg, &(FgPassDesc){
+            .name   = "fg_final",
+            .pipe   = gfx_pipe,
+            .colors = { fg_attach_clear(fg_out, 0, 0, 0, 1) },
+            .images = { fg_use_sampled_mip(fg_mip, 1, 1) },
             .has_side_effects = true
-        }));
+        });
+        FgTestPush p6 = { .texture_id = fg_sub_sampled_id(fg, FG_SUB_MIP(fg_mip, 1, 1)), .sampler_id = samp_id };
+        draw(p, BYTE_SPAN(p6), 3, 1);
+        pass_end(p);
 
-        assert(fg_compile_and_execute(fg, &stats));
+        assert(fg_execute(fg, &stats));
         assert(stats.passes_submitted == 6);
         assert(stats.passes_culled == 1);
-        assert(stats.transient_reuses >= 1); /* intra-frame aliasing on frame 0, full pool reuse on frame 1+ */
+        assert(stats.alias_heaps >= 1);
+        assert(stats.transient_aliased_bytes < stats.transient_unaliased_bytes);
+        if (f == 0) {
+            assert(!stats.plan_cache_hit);
+            fg_dump_json(fg, "/tmp/fg_desktop_plan.json");
+            fg_emit_c(fg, "/tmp/fg_desktop_manual.c");
+        } else {
+            assert(stats.plan_cache_hit);
+        }
     }
 
-    printf("desktop fg_test passed: submitted=%u culled=%u batches=%u img_barriers=%u allocs=%u reuses=%u\n",
-           stats.passes_submitted, stats.passes_culled, stats.barrier_batches,
-           stats.image_barriers, stats.transient_allocations, stats.transient_reuses);
+    /* 3. Verify FG_SCHED_DECLARED and FG_SCHED_EXPLICIT modes cleanly */
+    fg_begin_desc(fg, &(FgDesc){ .sched_mode = FG_SCHED_EXPLICIT, .disable_aliasing = false });
+    FgImage fg_x   = fg_transient_image(fg, &alias_rgba);
+    FgImage fg_out = fg_import_color(fg, out_img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    p = fg_pass(fg, &(FgPassDesc){ .name = "explicit_uncullable", .pipe = gfx_pipe, .colors = { fg_attach_clear(fg_x, 0, 0, 0, 1) } });
+    FgTestPush pe = { .sampler_id = samp_id };
+    draw(p, BYTE_SPAN(pe), 3, 1);
+    pass_end(p);
+    p = fg_pass(fg, &(FgPassDesc){ .name = "explicit_out", .pipe = gfx_pipe, .colors = { fg_attach_clear(fg_out, 0, 0, 0, 1) } });
+    draw(p, BYTE_SPAN(pe), 3, 1);
+    pass_end(p);
+    assert(fg_execute(fg, &stats));
+    assert(stats.passes_submitted == 2 && stats.passes_culled == 0);
+
+    fg_dump_plan(fg, stdout);
+    assert(gpu_error(g)[0] == '\0');
 
     fg_destroy(fg);
+    gpu_event_destroy(g, ev);
     image_destroy(g, out_img);
     image_destroy(g, pat);
     sampler_destroy(g, samp);

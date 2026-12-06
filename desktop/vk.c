@@ -218,7 +218,13 @@ typedef struct ImageSlot {
     ImageDesc      desc;
     char           name[48];
     bool           follows; /* no size of its own: the frame's, halved desc.frame_shift times */
+    bool           aliased; /* memory comes from a GpuAliasHeap, not dedicated s->memory */
 } ImageSlot;
+
+struct GpuAliasHeap {
+    VkDeviceMemory memory;
+    uint64_t       size;
+};
 
 typedef struct BufferSlot {
     VkBuffer       buffer;
@@ -353,6 +359,11 @@ struct Pass {
     bool            scoped; /* a timed scope is open: end_pass() owes it a timestamp */
     bool            depth_read_only; /* the depth attachment is tested, never written */
     bool            run_open;        /* a draw has used the pipeline, state, viewport and scissor as they are now */
+    bool            labeled;         /* debug utils label open for this pass */
+    GpuCmd         *owner_cmd;
+    PassDeferFn     defer_emit;
+    PassEndFn       defer_end;
+    void           *defer_user;
 };
 
 struct Upload {
@@ -372,6 +383,7 @@ struct Readback {
 struct GpuCmd {
     Gpu            *g;
     VkCommandBuffer cmd;
+    uint32_t        pending_barriers;
     bool            open;
 };
 
@@ -415,6 +427,7 @@ struct Gpu {
     bool            in_frame, profile;
     Image           frame_target;
     Pass            pass;
+    Pass            defer_pass;
     GpuCmd          explicit_cmd;
     Upload          upload;
     FrameStats     *recording; /* the frame being recorded, or `offline` */
@@ -445,6 +458,7 @@ struct Gpu {
     bool           swap_sizeless;
     uint32_t       window_width, window_height;
     Image          headless;
+    Format         frame_fmt;
 
     /* arenas: ARENA_DEVICE bumps forever, ARENA_TRANSIENT bumps inside one
      * frame's slice, ARENA_STAGING is a ring freed by the timeline */
@@ -462,6 +476,8 @@ struct Gpu {
     SamplerSlot samplers[MAX_BINDLESS_SAMPLERS];
     ShaderSlot  shaders[MAX_SHADERS];
     PipeSlot    pipes[MAX_PIPELINES];
+    VkEvent     events[64];
+    uint32_t    event_gen[64];
     Variant     variants[MAX_VARIANTS];
     uint32_t    shader_count, variant_count;
     bool        compiler_missing; /* slangc was looked for once and is not there */
@@ -1469,6 +1485,7 @@ Gpu *gpu_create(const GpuDesc *desc)
             .format = FMT_RGBA8_UNORM,
             .usage  = IMG_ATTACH | IMG_SAMPLED | IMG_STORAGE | IMG_XFER_SRC | IMG_XFER_DST,
         });
+        g->frame_fmt = FMT_RGBA8_UNORM;
     }
     return g;
 }
@@ -1530,6 +1547,8 @@ void gpu_destroy(Gpu *g)
         vkDestroyPipeline(g->device, g->pipes[i].compute, NULL);
     for (i = 0; i < g->variant_count; ++i)
         vkDestroyPipeline(g->device, g->variants[i].pipeline, NULL);
+    for (i = 0; i < 64; ++i)
+        vkDestroyEvent(g->device, g->events[i], NULL);
     for (i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i)
     {
         vkDestroyQueryPool(g->device, g->frames[i].timestamps, NULL);
@@ -1765,6 +1784,18 @@ ArenaStats arena_stats(const Gpu *g, Arena arena)
     return g->arena_stats[arena];
 }
 
+uint64_t arena_mark(const Gpu *g, Arena arena)
+{
+    MU_ASSERT(arena == ARENA_DEVICE || arena == ARENA_TRANSIENT);
+    return g->arena_stats[arena].used;
+}
+
+void arena_reset_to(Gpu *g, Arena arena, uint64_t mark)
+{
+    MU_ASSERT((arena == ARENA_DEVICE || arena == ARENA_TRANSIENT) && mark <= g->arena_stats[arena].used);
+    g->arena_stats[arena].used = mark;
+}
+
 /* ============================================================================
  * 8. IMAGES AND SAMPLERS
  * ==========================================================================*/
@@ -1872,7 +1903,7 @@ uint32_t image_sub_storage_id(Gpu *g, ImageSub sub)
 /* The Vulkan image and its memory, from the description the slot keeps.
  * image_create() does this once. An image that follows the frame has it done
  * again whenever the frame has another size. */
-static void image_build(Gpu *g, ImageSlot *s)
+static void image_build(Gpu *g, ImageSlot *s, GpuAliasHeap *heap, uint64_t heap_offset)
 {
     const ImageDesc  *desc         = &s->desc;
     bool              depth_format = s->format.aspect & VK_IMAGE_ASPECT_DEPTH_BIT;
@@ -1880,6 +1911,7 @@ static void image_build(Gpu *g, ImageSlot *s)
     uint32_t          height       = s->follows ? MU_MAX(g->info.height >> desc->frame_shift, 1u) : desc->height;
     VkImageCreateInfo info         = {
         .sType       = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .flags       = heap ? VK_IMAGE_CREATE_ALIAS_BIT : 0,
         .imageType   = desc->depth > 1 ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D,
         .format      = s->format.vk,
         .extent      = { width, height, MU_MAX(desc->depth, 1u) },
@@ -1907,10 +1939,20 @@ static void image_build(Gpu *g, ImageSlot *s)
                   (int)desc->format, (uint32_t)desc->usage, limits.maxExtent.width, limits.maxExtent.height, limits.maxExtent.depth, limits.maxMipLevels,
                   limits.maxArrayLayers, (uint32_t)limits.sampleCounts);
     VK_CHECK(vkCreateImage(g->device, &info, NULL, &s->image));
-    vkGetImageMemoryRequirements(g->device, s->image, &requirements);
-    /* a transient attachment never leaves the tile on GPUs that can keep it there */
-    s->memory = memory_allocate(g, requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, desc->transient ? VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT : 0, false);
-    VK_CHECK(vkBindImageMemory(g->device, s->image, s->memory, 0));
+    if (heap)
+    {
+        s->memory  = VK_NULL_HANDLE;
+        s->aliased = true;
+        VK_CHECK(vkBindImageMemory(g->device, s->image, heap->memory, heap_offset));
+    }
+    else
+    {
+        vkGetImageMemoryRequirements(g->device, s->image, &requirements);
+        /* a transient attachment never leaves the tile on GPUs that can keep it there */
+        s->memory  = memory_allocate(g, requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, desc->transient ? VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT : 0, false);
+        s->aliased = false;
+        VK_CHECK(vkBindImageMemory(g->device, s->image, s->memory, 0));
+    }
     s->width   = width;
     s->height  = height;
     s->depth   = info.extent.depth;
@@ -1939,7 +1981,7 @@ Image image_create(Gpu *g, const ImageDesc *desc)
     /* the caller's string need not outlive this call, and building the image again names it again */
     snprintf(s->name, sizeof s->name, "%.47s", desc->name ? desc->name : "");
     s->desc.name = desc->name ? s->name : NULL;
-    image_build(g, s);
+    image_build(g, s, NULL, 0);
 
     /* entry 0 is the whole image. Attachments use it, and its indices are the image's own: image_sampled_id(), image_storage_id() */
     whole = (ImageSub){ .image = { index, s->gen }, .mip_count = (uint16_t)s->mips, .layer_count = (uint16_t)s->layers };
@@ -1978,7 +2020,7 @@ static void images_follow_frame(Gpu *g)
         r->view_count = s->view_count;
         for (j = 0; j < s->view_count; ++j)
             r->views[j] = s->views[j].view;
-        image_build(g, s);
+        image_build(g, s, NULL, 0);
         memset(s->sync, 0, sizeof s->sync);        /* nothing has touched the new image */
         s->views[0].mip_count = (uint16_t)s->mips; /* entry 0 is the whole image, whatever that is now */
         for (j = 0, kept = 0; j < s->view_count; ++j)
@@ -2042,10 +2084,10 @@ void image_destroy(Gpu *g, Image img)
 
     if (!HANDLE_VALID(img)) /* like free(NULL) */
         return;
-    MU_ASSERT(s->memory); /* the frame image belongs to the swapchain */
+    MU_ASSERT(s->memory || s->aliased); /* the frame image belongs to the swapchain */
     r             = retire(g);
     r->image      = s->image;
-    r->memory     = s->memory;
+    r->memory     = s->aliased ? VK_NULL_HANDLE : s->memory;
     r->view_count = s->view_count;
     for (i = 0; i < s->view_count; ++i)
     {
@@ -2181,39 +2223,30 @@ static uint64_t hash_bytes(uint64_t hash, const void *data, size_t size)
  * already there. MU_SHADER_REBUILD=1 forces the compile. */
 ShaderId shader_load(Gpu *g, const ShaderDesc *desc)
 {
-    static const VkShaderStageFlagBits STAGE_BITS[] = {
-        [STAGE_VERTEX]   = VK_SHADER_STAGE_VERTEX_BIT,
-        [STAGE_FRAGMENT] = VK_SHADER_STAGE_FRAGMENT_BIT,
-        [STAGE_COMPUTE]  = VK_SHADER_STAGE_COMPUTE_BIT,
-        [STAGE_TASK]     = VK_SHADER_STAGE_TASK_BIT_EXT,
-        [STAGE_MESH]     = VK_SHADER_STAGE_MESH_BIT_EXT,
-    };
-    static const char *const STAGE_NAMES[] = {
-        [STAGE_VERTEX] = "vertex", [STAGE_FRAGMENT] = "fragment", [STAGE_COMPUTE] = "compute", [STAGE_TASK] = "amplification", [STAGE_MESH] = "mesh",
-    };
     const char              *entry       = desc->entry ? desc->entry : "main";
-    const char              *compiler    = getenv("SLANGC") ? getenv("SLANGC") : "slangc";
-    const char              *extension   = strrchr(desc->path, '.');
-    const char              *slash       = strrchr(desc->path, '/');
-    bool                     precompiled = extension && !strcmp(extension, ".spv");
-    int                      stem        = extension ? (int)(extension - desc->path) : (int)strlen(desc->path);
     uint64_t                 key         = 0xcbf29ce484222325ull, defines_key = 0xcbf29ce484222325ull;
-    uint64_t                 source_time = 0, spv_time;
     VkShaderModuleCreateInfo info        = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
-    char                     spv_path[1024], dir_path[512], file_path[1024], command[4096];
-    struct stat              st;
-    struct dirent           *item;
-    DIR                     *dir;
-    FILE                    *file;
-    uint32_t                *words;
+    VkShaderStageFlagBits    stage_bit   = VK_SHADER_STAGE_VERTEX_BIT;
+    const char              *stage_name  = "vertex";
     ShaderSlot              *s;
-    long                     bytes;
-    int                      length, status, code;
     uint32_t                 i;
+
+    switch (desc->stage)
+    {
+        case STAGE_VERTEX:   stage_bit = VK_SHADER_STAGE_VERTEX_BIT;   stage_name = "vertex";        break;
+        case STAGE_FRAGMENT: stage_bit = VK_SHADER_STAGE_FRAGMENT_BIT; stage_name = "fragment";      break;
+        case STAGE_COMPUTE:  stage_bit = VK_SHADER_STAGE_COMPUTE_BIT;  stage_name = "compute";       break;
+        case STAGE_TASK:     stage_bit = VK_SHADER_STAGE_TASK_BIT_EXT; stage_name = "amplification"; break;
+        case STAGE_MESH:     stage_bit = VK_SHADER_STAGE_MESH_BIT_EXT; stage_name = "mesh";          break;
+        default:             gpu_fatal("invalid shader stage 0x%x", (unsigned)desc->stage);
+    }
 
     for (i = 0; i < desc->define_count; ++i)
         defines_key = hash_bytes(defines_key, desc->defines[i], strlen(desc->defines[i]) + 1);
-    key = hash_bytes(key, desc->path, strlen(desc->path) + 1);
+    if (desc->code.data && desc->code.size)
+        key = hash_bytes(key, desc->code.data, desc->code.size);
+    else
+        key = hash_bytes(key, desc->path, strlen(desc->path) + 1);
     key = hash_bytes(key, entry, strlen(entry) + 1);
     key = hash_bytes(key, &desc->stage, sizeof desc->stage);
     key = hash_bytes(key, &defines_key, sizeof defines_key);
@@ -2225,70 +2258,103 @@ ShaderId shader_load(Gpu *g, const ShaderDesc *desc)
     if (g->shader_count + 1 == MAX_SHADERS)
         gpu_fatal("all %d shader slots are in use", MAX_SHADERS);
 
-    if (precompiled)
-        snprintf(spv_path, sizeof spv_path, "%s", desc->path);
-    else if (desc->define_count)
-        snprintf(spv_path, sizeof spv_path, "%.*s.%s.%08x.spv", stem, desc->path, entry, (uint32_t)defines_key);
-    else
-        snprintf(spv_path, sizeof spv_path, "%.*s.%s.spv", stem, desc->path, entry);
-
-    /* the newest .slang beside the source, so an edited #include rebuilds too */
-    snprintf(dir_path, sizeof dir_path, "%.*s", slash ? (int)(slash - desc->path) : 1, slash ? desc->path : ".");
-    dir = precompiled ? NULL : opendir(dir_path);
-    while (dir && (item = readdir(dir)))
+    if (desc->code.data && desc->code.size)
     {
-        extension = strrchr(item->d_name, '.');
-        snprintf(file_path, sizeof file_path, "%s/%s", dir_path, item->d_name);
-        if (extension && !strcmp(extension, ".slang") && !stat(file_path, &st))
-            source_time = MU_MAX(source_time, (uint64_t)st.st_mtim.tv_sec * 1000000000ull + (uint64_t)st.st_mtim.tv_nsec);
+        const uint32_t *cwords = (const uint32_t *)desc->code.data;
+        if (desc->code.size < 20 || (desc->code.size & 3u) || cwords[0] != 0x07230203u)
+            gpu_fatal("embedded shader code is not a valid SPIR-V module");
+        s             = &g->shaders[++g->shader_count];
+        s->key        = key;
+        s->stage      = stage_bit;
+        info.codeSize = desc->code.size;
+        info.pCode    = cwords;
+        snprintf(s->entry, sizeof s->entry, "%s", entry);
+        VK_CHECK(vkCreateShaderModule(g->device, &info, NULL, &s->module));
+        name_object(g, VK_OBJECT_TYPE_SHADER_MODULE, (uint64_t)s->module, desc->path ? desc->path : entry);
+        return (ShaderId)g->shader_count;
     }
-    if (dir)
-        closedir(dir);
-    spv_time = stat(spv_path, &st) ? 0 : (uint64_t)st.st_mtim.tv_sec * 1000000000ull + (uint64_t)st.st_mtim.tv_nsec;
 
-    /* a compiler already known to be missing is not asked again while a .spv exists */
-    if (source_time && (spv_time < source_time || getenv("MU_SHADER_REBUILD")) && !(g->compiler_missing && spv_time))
     {
-        /* column-major matrices match mu_math and mul(M, v); the entry point
-         * keeps its own name so one .slang can hold many stages */
-        length = snprintf(command, sizeof command, "\"%s\" \"%s\" -target spirv -entry %s -stage %s -O2 -matrix-layout-column-major -fvk-use-entrypoint-name -o \"%s\"",
-                          compiler, desc->path, entry, STAGE_NAMES[desc->stage], spv_path);
-        for (i = 0; i < desc->define_count && length < (int)sizeof command; ++i)
-            length += snprintf(command + length, sizeof command - (size_t)length, " -D%s", desc->defines[i]);
-        status = system(command);
-        code   = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-        /* 127 is the shell saying there is no compiler; a .spv that already
-         * exists is then the best there is. Said once, not once per shader. */
-        if (code == 127 && spv_time)
+        const char    *compiler    = getenv("SLANGC") ? getenv("SLANGC") : "slangc";
+        const char    *extension   = strrchr(desc->path, '.');
+        const char    *slash       = strrchr(desc->path, '/');
+        bool           precompiled = extension && !strcmp(extension, ".spv");
+        int            stem        = extension ? (int)(extension - desc->path) : (int)strlen(desc->path);
+        uint64_t       source_time = 0, spv_time;
+        char           spv_path[1024], dir_path[512], file_path[1024], command[4096];
+        struct stat    st;
+        struct dirent *item;
+        DIR           *dir;
+        FILE          *file;
+        uint32_t      *words;
+        long           bytes;
+        int            length, status, code;
+
+        if (precompiled)
+            snprintf(spv_path, sizeof spv_path, "%s", desc->path);
+        else if (desc->define_count)
+            snprintf(spv_path, sizeof spv_path, "%.*s.%s.%08x.spv", stem, desc->path, entry, (uint32_t)defines_key);
+        else
+            snprintf(spv_path, sizeof spv_path, "%.*s.%s.spv", stem, desc->path, entry);
+
+        /* the newest .slang beside the source, so an edited #include rebuilds too */
+        snprintf(dir_path, sizeof dir_path, "%.*s", slash ? (int)(slash - desc->path) : 1, slash ? desc->path : ".");
+        dir = precompiled ? NULL : opendir(dir_path);
+        while (dir && (item = readdir(dir)))
         {
-            fprintf(stderr, "vk: note: %s not found: shaders run from the .spv files already beside them, edits to .slang are not picked up\n", compiler);
-            g->compiler_missing = true;
+            extension = strrchr(item->d_name, '.');
+            snprintf(file_path, sizeof file_path, "%s/%s", dir_path, item->d_name);
+            if (extension && !strcmp(extension, ".slang") && !stat(file_path, &st))
+                source_time = MU_MAX(source_time, (uint64_t)st.st_mtim.tv_sec * 1000000000ull + (uint64_t)st.st_mtim.tv_nsec);
         }
-        else if (code != 0)
-            gpu_fatal("%s could not compile %s:%s (exit code %d)%s", compiler, desc->path, entry, code,
-                      code == 127 ? "; install Slang or set SLANGC to the slangc binary" : "");
+        if (dir)
+            closedir(dir);
+        spv_time = stat(spv_path, &st) ? 0 : (uint64_t)st.st_mtim.tv_sec * 1000000000ull + (uint64_t)st.st_mtim.tv_nsec;
+
+        /* a compiler already known to be missing is not asked again while a .spv exists */
+        if (source_time && (spv_time < source_time || getenv("MU_SHADER_REBUILD")) && !(g->compiler_missing && spv_time))
+        {
+            /* column-major matrices match mu_math and mul(M, v); the entry point
+             * keeps its own name so one .slang can hold many stages */
+            length = snprintf(command, sizeof command, "\"%s\" \"%s\" -target spirv -entry %s -stage %s -O2 -matrix-layout-column-major -fvk-use-entrypoint-name -o \"%s\"",
+                              compiler, desc->path, entry, stage_name, spv_path);
+            for (i = 0; i < desc->define_count && length < (int)sizeof command; ++i)
+                length += snprintf(command + length, sizeof command - (size_t)length, " -D%s", desc->defines[i]);
+            status = system(command);
+            code   = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+            /* 127 is the shell saying there is no compiler; a .spv that already
+             * exists is then the best there is. Said once, not once per shader. */
+            if (code == 127 && spv_time)
+            {
+                fprintf(stderr, "vk: note: %s not found: shaders run from the .spv files already beside them, edits to .slang are not picked up\n", compiler);
+                g->compiler_missing = true;
+            }
+            else if (code != 0)
+                gpu_fatal("%s could not compile %s:%s (exit code %d)%s", compiler, desc->path, entry, code,
+                          code == 127 ? "; install Slang or set SLANGC to the slangc binary" : "");
+        }
+
+        file = fopen(spv_path, "rb");
+        if (!file)
+            gpu_fatal("cannot open shader %s (from %s:%s)", spv_path, desc->path, entry);
+        fseek(file, 0, SEEK_END);
+        bytes = ftell(file);
+        fseek(file, 0, SEEK_SET);
+        words = MU_MALLOC((size_t)MU_MAX(bytes, 4l));
+        if (fread(words, 1, (size_t)bytes, file) != (size_t)bytes || bytes < 20 || words[0] != 0x07230203u)
+            gpu_fatal("%s is not a SPIR-V module", spv_path);
+        fclose(file);
+
+        s             = &g->shaders[++g->shader_count];
+        s->key        = key;
+        s->stage      = stage_bit;
+        info.codeSize = (size_t)bytes;
+        info.pCode    = words;
+        snprintf(s->entry, sizeof s->entry, "%s", entry);
+        VK_CHECK(vkCreateShaderModule(g->device, &info, NULL, &s->module));
+        name_object(g, VK_OBJECT_TYPE_SHADER_MODULE, (uint64_t)s->module, spv_path);
+        MU_FREE(words);
     }
-
-    file = fopen(spv_path, "rb");
-    if (!file)
-        gpu_fatal("cannot open shader %s (from %s:%s)", spv_path, desc->path, entry);
-    fseek(file, 0, SEEK_END);
-    bytes = ftell(file);
-    fseek(file, 0, SEEK_SET);
-    words = MU_MALLOC((size_t)MU_MAX(bytes, 4l));
-    if (fread(words, 1, (size_t)bytes, file) != (size_t)bytes || bytes < 20 || words[0] != 0x07230203u)
-        gpu_fatal("%s is not a SPIR-V module", spv_path);
-    fclose(file);
-
-    s             = &g->shaders[++g->shader_count];
-    s->key        = key;
-    s->stage      = STAGE_BITS[desc->stage];
-    info.codeSize = (size_t)bytes;
-    info.pCode    = words;
-    snprintf(s->entry, sizeof s->entry, "%s", entry);
-    VK_CHECK(vkCreateShaderModule(g->device, &info, NULL, &s->module));
-    name_object(g, VK_OBJECT_TYPE_SHADER_MODULE, (uint64_t)s->module, spv_path);
-    MU_FREE(words);
     return (ShaderId)g->shader_count;
 }
 
@@ -2374,6 +2440,12 @@ void pipe_destroy(Gpu *g, Pipe p)
             g->variants[i]      = g->variants[--g->variant_count];
         }
     *slot = (PipeSlot){ .gen = slot->gen + 1 };
+}
+
+bool gpu_pipe_is_graphics(const Gpu *g, Pipe p)
+{
+    MU_ASSERT(HANDLE_VALID(p) && p.index < MAX_PIPELINES && g->pipes[p.index].gen == p.gen);
+    return g->pipes[p.index].key.compute == SHADER_NONE;
 }
 
 /* The presets are reverse-Z: near is 1, far is 0, clear depth to 0.
@@ -2521,6 +2593,10 @@ static void swapchain_create(Gpu *g)
     swapchain_release(g);
     g->swapchain  = fresh;
     g->swap_count = image_count;
+    g->frame_fmt  = FMT_RGBA8_UNORM;
+    for (i = 1; i < FMT_COUNT; ++i)
+        if (g->formats[i].vk == format.format)
+            g->frame_fmt = (Format)i;
 
     for (i = 0; i < image_count; ++i)
     {
@@ -2557,6 +2633,7 @@ bool gpu_set_surface(Gpu *g, VkSurfaceKHR surface)
     /* until a swapchain says otherwise the frame is the headless image */
     g->info.width  = g->desc.width;
     g->info.height = g->desc.height;
+    g->frame_fmt   = FMT_RGBA8_UNORM;
     images_follow_frame(g);
     if (!surface)
         return true;
@@ -2704,6 +2781,11 @@ Image frame_image(Gpu *g)
     return g->frame_target;
 }
 
+Format frame_format(const Gpu *g)
+{
+    return g->frame_fmt ? g->frame_fmt : FMT_RGBA8_UNORM;
+}
+
 /* ============================================================================
  * 11. PASSES AND COMMANDS
  *     declaration -> barriers -> dynamic rendering -> pipeline
@@ -2711,58 +2793,6 @@ Image frame_image(Gpu *g)
 
 /* One attachment: its barrier and its VkRenderingAttachmentInfo. Colour and
  * depth differ only in layout, stage and access, which the caller passes in. */
-static ImageSlot *attach(Pass *p, const Attach *a, VkImageLayout layout, VkPipelineStageFlags2 stages, VkAccessFlags2 access, VkRenderingAttachmentInfo *info, VkExtent2D *area)
-{
-    static const VkAttachmentLoadOp  LOAD_OPS[]  = { [LOAD] = VK_ATTACHMENT_LOAD_OP_LOAD, [CLEAR] = VK_ATTACHMENT_LOAD_OP_CLEAR, [DONT_CARE] = VK_ATTACHMENT_LOAD_OP_DONT_CARE };
-    static const VkAttachmentStoreOp STORE_OPS[] = { [STORE] = VK_ATTACHMENT_STORE_OP_STORE, [STORE_DISCARD] = VK_ATTACHMENT_STORE_OP_DONT_CARE };
-    Gpu                             *g           = p->g;
-    ImageSlot                       *s           = image_slot(g, a->image.image);
-    /* an attachment is exactly one mip */
-    ImageSub target  = { .image = a->image.image, .mip = a->image.mip, .mip_count = 1, .layer = a->image.layer, .layer_count = a->image.layer_count };
-    ImageSub resolve = { .image = a->resolve.image, .mip = a->resolve.mip, .mip_count = 1, .layer = a->resolve.layer, .layer_count = a->resolve.layer_count };
-    bool     depth   = s->format.aspect & VK_IMAGE_ASPECT_DEPTH_BIT;
-    uint32_t width   = MU_MAX(s->width >> target.mip, 1u);
-    uint32_t height  = MU_MAX(s->height >> target.mip, 1u);
-    uint32_t i;
-
-    /* read-only is a promise that the pass writes nothing: no clear, no resolve */
-    MU_ASSERT(!a->read_only || (a->load == LOAD && !HANDLE_VALID(a->resolve.image)));
-    sync_image(g, target, layout, stages, access, !a->read_only);
-    *info = (VkRenderingAttachmentInfo){
-        .sType       = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-        .imageView   = image_view(g, s, target, s->format.aspect)->view,
-        .imageLayout = layout,
-        .loadOp      = LOAD_OPS[a->load],
-        /* what was only read has nothing to store, and a store would count as a write */
-        .storeOp     = a->read_only ? VK_ATTACHMENT_STORE_OP_NONE : STORE_OPS[a->store],
-    };
-    /* the header's clear[4] is a colour, or depth followed by stencil */
-    for (i = 0; i < 4; ++i)
-        info->clearValue.color.float32[i] = a->clear[i];
-    for (i = 0; i < 4 && s->format.integer; ++i)
-        info->clearValue.color.uint32[i] = (uint32_t)a->clear[i];
-    if (depth)
-        info->clearValue.depthStencil = (VkClearDepthStencilValue){ a->clear[0], (uint32_t)a->clear[1] };
-
-    if (HANDLE_VALID(a->resolve.image))
-    {
-        sync_image(g, resolve, layout, stages, access, true);
-        /* resolve_mode is a VkResolveModeFlagBits; 0 picks the one that is
-         * always legal: average for colour, sample zero for depth and integers */
-        info->resolveMode        = a->resolve_mode ? (VkResolveModeFlagBits)a->resolve_mode
-                                   : depth || s->format.integer ? VK_RESOLVE_MODE_SAMPLE_ZERO_BIT
-                                                                : VK_RESOLVE_MODE_AVERAGE_BIT;
-        info->resolveImageView   = image_view(g, image_slot(g, a->resolve.image), resolve, s->format.aspect)->view;
-        info->resolveImageLayout = layout;
-    }
-
-    p->samples               = s->samples;
-    p->stat->declared_bytes += (uint64_t)width * height * s->format.bytes * s->samples;
-    area->width              = area->width ? area->width : width;
-    area->height             = area->height ? area->height : height;
-    return s;
-}
-
 /* Resolves the VkPipeline for (pipe, attachments, static state), binds it when
  * it changed, and emits the dynamic state when the DrawState changed. */
 static void pass_apply(Pass *p)
@@ -2967,158 +2997,9 @@ static void pass_apply(Pass *p)
     p->run_open      = false;
 }
 
-Pass *begin_pass(Gpu *g, const PassDesc *desc)
-{
-    static const VkAccessFlags2 STORAGE_ACCESS[] = {
-        [ACC_READ]  = VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
-        [ACC_WRITE] = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-        [ACC_RW]    = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-    };
-    static const VkAccessFlags2 BUFFER_ACCESS[] = {
-        [ACC_READ]  = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
-        [ACC_WRITE] = VK_ACCESS_2_SHADER_WRITE_BIT,
-        [ACC_RW]    = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
-    };
-    Pass                     *p       = &g->pass;
-    VkCommandBuffer           cmd     = cmd_open(g);
-    FrameStats               *stats   = g->recording;
-    Frame                    *frame   = &g->frames[g->frame_index];
-    bool                      counted = stats->pass_count < MAX_PASSES;
-    VkPipelineStageFlags2     stages  = desc->kind == PASS_COMPUTE ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
-                                                                   : VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
-    uint32_t                  barriers_before = stats->barriers;
-    VkExtent2D                area            = { desc->width, desc->height };
-    VkDebugUtilsLabelEXT      label           = { .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT, .pLabelName = desc->name ? desc->name : "pass" };
-    VkRenderingAttachmentInfo colors[MAX_COLOR_ATTACHMENTS], depth;
-    VkRenderingInfo           rendering = {
-        .sType                = VK_STRUCTURE_TYPE_RENDERING_INFO,
-        .layerCount           = MU_MAX(MU_MAX(desc->colors[0].image.layer_count, desc->depth.image.layer_count), 1),
-        /* slot 0 is zeroed, so a pass without an initial pipe gets view mask 0 */
-        .viewMask             = g->pipes[desc->pipe.index % MAX_PIPELINES].key.view_mask,
-        .colorAttachmentCount = desc->color_count,
-        .pColorAttachments    = colors,
-    };
-    const ImageUse  *image_use;
-    const BufferUse *buffer_use;
-    ImageSlot       *s;
-    bool             sampled, is_depth;
-    uint32_t         i;
-
-    MU_ASSERT(!p->open && !g->upload.open);
-    MU_ASSERT(desc->color_count <= MAX_COLOR_ATTACHMENTS && desc->image_count <= MAX_IMAGE_USES && desc->buffer_count <= MAX_BUFFER_USES);
-
-    memset(p, 0, sizeof *p);
-    p->g       = g;
-    p->cmd     = cmd;
-    p->kind    = desc->kind;
-    p->state   = desc->state;
-    p->samples = 1;
-    p->open    = true;
-    /* passes beyond MAX_PASSES still run; they just share one stat row and are not timed */
-    p->row   = stats->pass_count;
-    p->stat  = counted ? &stats->passes[p->row] : &g->spill;
-    p->timed = counted && g->in_frame && frame->profiled;
-    p->views = 1;
-    stats->pass_count += counted;
-    memset(p->stat, 0, sizeof *p->stat);
-    snprintf(p->stat->name, sizeof p->stat->name, "%s", label.pLabelName);
-
-    /* ---- declaration -> barriers ---------------------------------------- */
-    for (i = 0; i < desc->color_count; ++i)
-    {
-        MU_ASSERT(!desc->colors[i].read_only); /* a colour nobody writes is not an attachment */
-        s = attach(p, &desc->colors[i], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                   VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, &colors[i], &area);
-        p->color_formats[i] = s->format.vk;
-        p->color_integer[i] = s->format.integer;
-    }
-    p->color_count = desc->color_count;
-    if (desc->has_depth)
-    {
-        /* Read-only depth takes the layout a sampled depth image has, the one
-         * its bindless descriptor was written with. A pass that also lists the
-         * image below then gets one barrier for both uses: tested and sampled. */
-        s = attach(p, &desc->depth, desc->depth.read_only ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                   VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-                   VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | (desc->depth.read_only ? 0 : VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT), &depth, &area);
-        p->depth_read_only           = desc->depth.read_only;
-        p->depth_format              = s->format.vk;
-        p->stencil_format            = s->format.aspect & VK_IMAGE_ASPECT_STENCIL_BIT ? s->format.vk : VK_FORMAT_UNDEFINED;
-        rendering.pDepthAttachment   = &depth;
-        rendering.pStencilAttachment = p->stencil_format ? &depth : NULL;
-    }
-    for (i = 0; i < desc->image_count; ++i)
-    {
-        image_use = &desc->images[i];
-        s         = image_slot(g, image_use->image.image);
-        sampled   = image_use->type == IMAGE_SAMPLED;
-        is_depth  = s->format.aspect & VK_IMAGE_ASPECT_DEPTH_BIT;
-        MU_ASSERT(!sampled || image_use->access == ACC_READ);
-        /* the layouts the bindless descriptors were written with */
-        sync_image(g, image_use->image,
-                  !sampled ? VK_IMAGE_LAYOUT_GENERAL : is_depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                  stages, sampled ? VK_ACCESS_2_SHADER_SAMPLED_READ_BIT : STORAGE_ACCESS[image_use->access], !sampled && image_use->access != ACC_READ);
-        p->stat->declared_bytes += (uint64_t)MU_MAX(s->width >> image_use->image.mip, 1u) * MU_MAX(s->height >> image_use->image.mip, 1u) * s->format.bytes;
-    }
-    for (i = 0; i < desc->buffer_count; ++i)
-    {
-        buffer_use = &desc->buffers[i];
-        /* DRAW_INDIRECT is the stage that reads indirect arguments, for draws and dispatches alike */
-        sync_buffer(g, buffer_use->range.buffer, stages | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, BUFFER_ACCESS[buffer_use->access], buffer_use->access != ACC_READ);
-        p->stat->declared_bytes += buffer_use->range.size;
-    }
-    barriers_flush(g, cmd);
-    p->stat->barriers = stats->barriers - barriers_before;
-
-    if (g->debug_utils)
-        vkCmdBeginDebugUtilsLabelEXT(cmd, &label);
-    if (p->timed)
-        frame->pass_queries[p->row][0] = timestamp(frame, cmd, 1);
-
-    /* ---- dynamic rendering ---------------------------------------------- */
-    if (desc->kind == PASS_GRAPHICS)
-    {
-        MU_ASSERT(area.width && area.height);
-        rendering.renderArea.extent = area;
-        vkCmdBeginRendering(cmd, &rendering);
-        p->views = MU_MAX(mu_popcount_u32(rendering.viewMask), 1u);
-        /* every pass starts with all of its area in view */
-        p->area = area;
-        set_viewport(p, 0.0f, 0.0f, (float)area.width, (float)area.height);
-        set_scissor(p, 0, 0, area.width, area.height);
-    }
-
-    /* ---- pipeline -------------------------------------------------------- */
-    /* An all-zero state would write nothing at all. In a PassDesc it means the
-     * default instead: opaque, no depth test, no culling, every channel written. */
-    if (!memcmp(&p->state, &(DrawState){ 0 }, sizeof p->state))
-        p->state.write_mask = 0xffff;
-    if (HANDLE_VALID(desc->pipe))
-        bind_pipe(p, desc->pipe);
-    return p;
-}
-
-void end_pass(Pass *p)
-{
-    Gpu   *g     = p->g;
-    Frame *frame = &g->frames[g->frame_index];
-
-    MU_ASSERT(p->open);
-    /* The last scope ends here, while the pass still renders: what ends a
-     * pass (resolve, store) is the pass's time and no scope's. */
-    if (p->scoped)
-        timestamp(frame, p->cmd, p->views);
-    if (p->kind == PASS_GRAPHICS)
-        vkCmdEndRendering(p->cmd);
-    if (p->timed)
-        frame->pass_queries[p->row][1] = timestamp(frame, p->cmd, 1);
-    if (g->debug_utils)
-        vkCmdEndDebugUtilsLabelEXT(p->cmd);
-    p->open = false;
-}
-
 void bind_pipe(Pass *p, Pipe pipe)
 {
+    if (p->defer_emit) { MU_ASSERT(p->open); p->defer_emit(p->defer_user, &(GpuPassCmd){ .op = GPU_OP_BIND_PIPE, .pipe = pipe }); return; }
     PipeSlot *slot = &p->g->pipes[pipe.index % MAX_PIPELINES];
 
     MU_ASSERT(p->open && HANDLE_VALID(pipe) && pipe.index < MAX_PIPELINES && slot->gen == pipe.gen);
@@ -3134,6 +3015,7 @@ void bind_pipe(Pass *p, Pipe pipe)
 
 void set_state(Pass *p, DrawState state)
 {
+    if (p->defer_emit) { MU_ASSERT(p->open); p->defer_emit(p->defer_user, &(GpuPassCmd){ .op = GPU_OP_SET_STATE, .state = state }); return; }
     MU_ASSERT(p->open);
     p->state = state;
     /* without a pipe yet the state waits for bind_pipe; compute has none */
@@ -3147,6 +3029,7 @@ void set_state(Pass *p, DrawState state)
  * is already set emits nothing, like the draw state. */
 void set_viewport(Pass *p, float x, float y, float width, float height)
 {
+    if (p->defer_emit) { MU_ASSERT(p->open); p->defer_emit(p->defer_user, &(GpuPassCmd){ .op = GPU_OP_SET_VIEWPORT, .vp = { x, y, width, height } }); return; }
     VkViewport viewport = { x, y + height, width, -height, 0.0f, 1.0f };
 
     MU_ASSERT(p->open && p->kind == PASS_GRAPHICS && width > 0.0f && height > 0.0f);
@@ -3161,6 +3044,7 @@ void set_viewport(Pass *p, float x, float y, float width, float height)
  * area undefined, and the clip rectangles of a UI are free to start off screen. */
 void set_scissor(Pass *p, int32_t x, int32_t y, uint32_t width, uint32_t height)
 {
+    if (p->defer_emit) { MU_ASSERT(p->open); p->defer_emit(p->defer_user, &(GpuPassCmd){ .op = GPU_OP_SET_SCISSOR, .sc = { x, y, (int32_t)width, (int32_t)height } }); return; }
     int64_t  left    = MU_CLAMP((int64_t)x, 0, (int64_t)p->area.width);
     int64_t  top     = MU_CLAMP((int64_t)y, 0, (int64_t)p->area.height);
     int64_t  right   = MU_CLAMP((int64_t)x + width, 0, (int64_t)p->area.width);
@@ -3200,6 +3084,7 @@ static void pass_draw(Pass *p, DataSpan push)
 
 void draw(Pass *p, DataSpan push, uint32_t vertices, uint32_t instances)
 {
+    if (p->defer_emit) { MU_ASSERT(p->open); p->defer_emit(p->defer_user, &(GpuPassCmd){ .op = GPU_OP_DRAW, .push = push, .u = { vertices, instances, 0 } }); return; }
     pass_draw(p, push);
     vkCmdDraw(p->cmd, vertices, instances, 0, 0);
 }
@@ -3209,6 +3094,7 @@ void draw(Pass *p, DataSpan push, uint32_t vertices, uint32_t instances)
  * buffer itself and then the vertex that index names. */
 void draw_indexed(Pass *p, DataSpan push, uint32_t indices, uint32_t instances)
 {
+    if (p->defer_emit) { MU_ASSERT(p->open); p->defer_emit(p->defer_user, &(GpuPassCmd){ .op = GPU_OP_DRAW_INDEXED, .push = push, .u = { indices, instances, 0 } }); return; }
     pass_draw(p, push);
     vkCmdDraw(p->cmd, indices, instances, 0, 0);
 }
@@ -3216,12 +3102,14 @@ void draw_indexed(Pass *p, DataSpan push, uint32_t indices, uint32_t instances)
 /* `arguments` holds VkDrawIndirectCommand records; stride 0 means tightly packed. */
 void draw_indirect(Pass *p, DataSpan push, Range arguments, uint32_t max_draws, uint32_t stride)
 {
+    if (p->defer_emit) { MU_ASSERT(p->open); p->defer_emit(p->defer_user, &(GpuPassCmd){ .op = GPU_OP_DRAW_INDIRECT, .push = push, .ranges = { arguments }, .u = { max_draws, stride, 0 } }); return; }
     pass_draw(p, push);
     vkCmdDrawIndirect(p->cmd, buffer_slot(p->g, arguments.buffer)->buffer, arguments.offset, max_draws, stride ? stride : sizeof(VkDrawIndirectCommand));
 }
 
 void draw_indirect_count(Pass *p, DataSpan push, Range arguments, Range counter, uint32_t max_draws, uint32_t stride)
 {
+    if (p->defer_emit) { MU_ASSERT(p->open); p->defer_emit(p->defer_user, &(GpuPassCmd){ .op = GPU_OP_DRAW_INDIRECT_COUNT, .push = push, .ranges = { arguments, counter }, .u = { max_draws, stride, 0 } }); return; }
     MU_ASSERT(p->g->info.draw_indirect_count);
     pass_draw(p, push);
     vkCmdDrawIndirectCount(p->cmd, buffer_slot(p->g, arguments.buffer)->buffer, arguments.offset, buffer_slot(p->g, counter.buffer)->buffer, counter.offset,
@@ -3230,6 +3118,7 @@ void draw_indirect_count(Pass *p, DataSpan push, Range arguments, Range counter,
 
 void dispatch(Pass *p, DataSpan push, uint32_t x, uint32_t y, uint32_t z)
 {
+    if (p->defer_emit) { MU_ASSERT(p->open); p->defer_emit(p->defer_user, &(GpuPassCmd){ .op = GPU_OP_DISPATCH, .push = push, .u = { x, y, z } }); return; }
     pass_push(p, push);
     vkCmdDispatch(p->cmd, x, y, z);
     p->stat->dispatches++;
@@ -3238,6 +3127,7 @@ void dispatch(Pass *p, DataSpan push, uint32_t x, uint32_t y, uint32_t z)
 
 void dispatch_indirect(Pass *p, DataSpan push, Range arguments)
 {
+    if (p->defer_emit) { MU_ASSERT(p->open); p->defer_emit(p->defer_user, &(GpuPassCmd){ .op = GPU_OP_DISPATCH_INDIRECT, .push = push, .ranges = { arguments } }); return; }
     pass_push(p, push);
     vkCmdDispatchIndirect(p->cmd, buffer_slot(p->g, arguments.buffer)->buffer, arguments.offset);
     p->stat->dispatches++;
@@ -3368,6 +3258,103 @@ void upload_image(Upload *u, ImageSub dst, DataSpan src)
     u->image_count = MU_MAX(u->image_count, i + 1);
 }
 
+void upload_end(Gpu *g, Upload *u);
+
+static void upload_track_image(Gpu *g, Upload *u, Image img)
+{
+    uint32_t i;
+    for (i = 0; i < u->image_count && u->images[i].index != img.index; ++i)
+    {
+    }
+    if (i == MAX_UPLOAD_IMAGES)
+    {
+        upload_end(g, u);
+        u->open = true;
+        i       = 0;
+    }
+    u->images[i]   = img;
+    u->image_count = MU_MAX(u->image_count, i + 1);
+}
+
+void copy_buffer(Upload *u, Range dst, Range src)
+{
+    Gpu         *g      = u->g;
+    BufferSlot  *db     = buffer_slot(g, dst.buffer);
+    BufferSlot  *sb     = buffer_slot(g, src.buffer);
+    uint64_t     bytes  = MU_MIN(dst.size, src.size);
+    VkBufferCopy region = { .srcOffset = src.offset, .dstOffset = dst.offset, .size = bytes };
+    VkCommandBuffer cmd;
+
+    MU_ASSERT(u->open && dst.offset + bytes <= db->size && src.offset + bytes <= sb->size);
+    cmd = cmd_open(g);
+    sync_buffer(g, src.buffer, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, false);
+    sync_buffer(g, dst.buffer, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, true);
+    barriers_flush(g, cmd);
+    vkCmdCopyBuffer(cmd, sb->buffer, db->buffer, 1, &region);
+    u->wrote_buffers = true;
+}
+
+void copy_image(Upload *u, ImageSub dst, ImageSub src)
+{
+    Gpu         *g      = u->g;
+    ImageSlot   *ds     = image_slot(g, dst.image);
+    ImageSlot   *ss     = image_slot(g, src.image);
+    uint32_t     layers = MU_MAX(MU_MIN(dst.layer_count ? dst.layer_count : ds->layers, src.layer_count ? src.layer_count : ss->layers), 1u);
+    uint32_t     sw     = MU_MAX(ss->width >> src.mip, 1u), sh = MU_MAX(ss->height >> src.mip, 1u);
+    uint32_t     dw     = MU_MAX(ds->width >> dst.mip, 1u), dh = MU_MAX(ds->height >> dst.mip, 1u);
+    VkImageCopy  region = {
+        .srcSubresource = { ss->format.aspect, src.mip, src.layer, layers },
+        .dstSubresource = { ds->format.aspect, dst.mip, dst.layer, layers },
+        .extent         = { MU_MIN(sw, dw), MU_MIN(sh, dh), MU_MIN(ss->depth, ds->depth) },
+    };
+    VkCommandBuffer cmd;
+
+    MU_ASSERT(u->open);
+    cmd = cmd_open(g);
+    sync_image(g, (ImageSub){ .image = src.image, .mip = src.mip, .mip_count = 1 }, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+               VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, false);
+    sync_image(g, (ImageSub){ .image = dst.image, .mip = dst.mip, .mip_count = 1 }, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+               VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, true);
+    barriers_flush(g, cmd);
+    vkCmdCopyImage(cmd, ss->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ds->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    upload_track_image(g, u, dst.image);
+}
+
+void generate_mips(Upload *u, Image img)
+{
+    Gpu        *g = u->g;
+    ImageSlot  *s = image_slot(g, img);
+    VkCommandBuffer cmd;
+    uint32_t    mip;
+
+    MU_ASSERT(u->open && s->samples == 1);
+    if (s->mips <= 1)
+        return;
+    cmd = cmd_open(g);
+    sync_image(g, (ImageSub){ .image = img, .mip = 0, .mip_count = 1 }, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+               VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, false);
+    for (mip = 1; mip < s->mips; ++mip)
+    {
+        uint32_t sw = MU_MAX(s->width >> (mip - 1u), 1u), sh = MU_MAX(s->height >> (mip - 1u), 1u);
+        uint32_t dw = MU_MAX(s->width >> mip, 1u),        dh = MU_MAX(s->height >> mip, 1u);
+        VkImageBlit blit = {
+            .srcSubresource = { s->format.aspect, mip - 1u, 0, s->layers },
+            .srcOffsets     = { { 0, 0, 0 }, { (int32_t)sw, (int32_t)sh, 1 } },
+            .dstSubresource = { s->format.aspect, mip, 0, s->layers },
+            .dstOffsets     = { { 0, 0, 0 }, { (int32_t)dw, (int32_t)dh, 1 } },
+        };
+        sync_image(g, (ImageSub){ .image = img, .mip = (uint16_t)mip, .mip_count = 1 }, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, true);
+        barriers_flush(g, cmd);
+        vkCmdBlitImage(cmd, s->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                       1, &blit, VK_FILTER_LINEAR);
+        sync_image(g, (ImageSub){ .image = img, .mip = (uint16_t)mip, .mip_count = 1 }, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, false);
+    }
+    barriers_flush(g, cmd);
+    upload_track_image(g, u, img);
+}
+
 void upload_end(Gpu *g, Upload *u)
 {
     VkMemoryBarrier2 barrier = {
@@ -3398,7 +3385,9 @@ void upload_end(Gpu *g, Upload *u)
             s        = image_slot(g, u->images[i]);
             is_depth = s->format.aspect & VK_IMAGE_ASPECT_DEPTH_BIT;
             for (mip = 0; mip < s->mips; ++mip)
-                if ((s->usage & IMG_SAMPLED) && s->sync[mip].layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
+                if ((s->usage & IMG_SAMPLED)
+                    && (s->sync[mip].layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+                        || s->sync[mip].layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL))
                     sync_image(g, (ImageSub){ .image = u->images[i], .mip = (uint16_t)mip, .mip_count = 1 },
                               is_depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, STAGES_SHADER,
                               VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, false);
@@ -3537,6 +3526,7 @@ const FrameStats *gpu_stats(const Gpu *g)
 void pass_note(Pass *p, PassNote note)
 {
     MU_ASSERT(p->open);
+    if (p->defer_emit) { p->defer_emit(p->defer_user, &(GpuPassCmd){ .op = GPU_OP_PASS_NOTE, .note = note }); return; }
     p->stat->note = note;
 }
 
@@ -3544,6 +3534,7 @@ void pass_note(Pass *p, PassNote note)
  * begins a scope is also where the scope before it ends. */
 void pass_scope(Pass *p, const char *name)
 {
+    if (p->defer_emit) { MU_ASSERT(p->open); p->defer_emit(p->defer_user, &(GpuPassCmd){ .op = GPU_OP_PASS_SCOPE, .label = name }); return; }
     Gpu        *g     = p->g;
     FrameStats *stats = g->recording;
     Frame      *frame = &g->frames[g->frame_index];
@@ -3640,6 +3631,17 @@ uint32_t gpu_image_mips(const Gpu *g, Image img)
     return m ? m : 1u;
 }
 
+void gpu_image_sync_state(const Gpu *g, Image img, uint32_t mip, VkImageLayout *layout,
+                          VkPipelineStageFlags2 *stages, VkAccessFlags2 *access, bool *written)
+{
+    const ImageSlot *s = image_slot(g, img);
+    const Sync      *sy = &s->sync[mip < s->mips ? mip : 0];
+    if (layout)  *layout  = sy->layout;
+    if (stages)  *stages  = sy->stages;
+    if (access)  *access  = sy->access;
+    if (written) *written = sy->written;
+}
+
 void gpu_mark_image_layout(Gpu *g, Image img, VkImageLayout layout, VkPipelineStageFlags2 stages, VkAccessFlags2 access)
 {
     ImageSlot *s = image_slot(g, img);
@@ -3665,6 +3667,7 @@ void gpu_cmd_barrier(GpuCmd *cmd, const VkDependencyInfo *dep)
     MU_ASSERT(cmd && cmd->open && !cmd->g->pass.open && dep);
     vkCmdPipelineBarrier2(cmd->cmd, dep);
     cmd->g->recording->barriers++;
+    cmd->pending_barriers++;
 }
 
 Pass *gpu_cmd_begin_compute(GpuCmd *cmd, Pipe pipe)
@@ -3672,38 +3675,54 @@ Pass *gpu_cmd_begin_compute(GpuCmd *cmd, Pipe pipe)
     Gpu        *g     = cmd->g;
     Pass       *p     = &g->pass;
     FrameStats *stats = g->recording;
+    Frame      *frame = &g->frames[g->frame_index];
     bool        counted;
 
     MU_ASSERT(cmd && cmd->open && !p->open);
     counted = stats->pass_count < MAX_PASSES;
     memset(p, 0, sizeof *p);
-    p->g    = g;
-    p->cmd  = cmd->cmd;
-    p->kind = PASS_COMPUTE;
-    p->open = true;
-    p->row  = stats->pass_count;
-    p->stat = counted ? &stats->passes[p->row] : &g->spill;
+    p->g          = g;
+    p->cmd        = cmd->cmd;
+    p->owner_cmd  = cmd;
+    p->kind       = PASS_COMPUTE;
+    p->open  = true;
+    p->row   = stats->pass_count;
+    p->stat  = counted ? &stats->passes[p->row] : &g->spill;
+    p->timed = counted && g->in_frame && frame->profiled;
+    p->views = 1;
     stats->pass_count += counted;
     memset(p->stat, 0, sizeof *p->stat);
+    p->stat->barriers = cmd->pending_barriers;
+    cmd->pending_barriers = 0;
     snprintf(p->stat->name, sizeof p->stat->name, "%s", "compute");
+    if (p->timed)
+        frame->pass_queries[p->row][0] = timestamp(frame, p->cmd, 1);
     if (HANDLE_VALID(pipe))
         bind_pipe(p, pipe);
     return p;
 }
 
-void gpu_cmd_end_compute(GpuCmd *cmd, Pass *p)
+static void end_compute_internal(GpuCmd *cmd, Pass *p)
 {
-    MU_ASSERT(cmd && cmd->open && p == &cmd->g->pass && p->open && p->kind == PASS_COMPUTE);
+    Gpu   *g     = cmd->g;
+    Frame *frame = &g->frames[g->frame_index];
+
+    MU_ASSERT(cmd && cmd->open && p == &g->pass && p->open && p->kind == PASS_COMPUTE);
+    if (p->scoped)
+        timestamp(frame, p->cmd, p->views);
+    if (p->timed)
+        frame->pass_queries[p->row][1] = timestamp(frame, p->cmd, 1);
     p->open = false;
 }
 
 Pass *gpu_cmd_begin_graphics(GpuCmd *cmd, const GpuRenderPassDesc *desc)
 {
-    static const VkAttachmentLoadOp  LOAD_OPS[]  = { [LOAD] = VK_ATTACHMENT_LOAD_OP_LOAD, [CLEAR] = VK_ATTACHMENT_LOAD_OP_CLEAR, [DONT_CARE] = VK_ATTACHMENT_LOAD_OP_DONT_CARE };
-    static const VkAttachmentStoreOp STORE_OPS[] = { [STORE] = VK_ATTACHMENT_STORE_OP_STORE, [STORE_DISCARD] = VK_ATTACHMENT_STORE_OP_DONT_CARE };
+    static const VkAttachmentLoadOp  LOAD_OPS[]  = { [LOAD_KEEP] = VK_ATTACHMENT_LOAD_OP_LOAD, [LOAD_CLEAR] = VK_ATTACHMENT_LOAD_OP_CLEAR, [LOAD_DISCARD] = VK_ATTACHMENT_LOAD_OP_DONT_CARE };
+    static const VkAttachmentStoreOp STORE_OPS[] = { [STORE_KEEP] = VK_ATTACHMENT_STORE_OP_STORE, [STORE_ATTACH] = VK_ATTACHMENT_STORE_OP_STORE, [STORE_DISCARD] = VK_ATTACHMENT_STORE_OP_DONT_CARE };
     Gpu                             *g           = cmd->g;
     Pass                            *p           = &g->pass;
     FrameStats                      *stats       = g->recording;
+    Frame                           *frame       = &g->frames[g->frame_index];
     bool                             counted     = stats->pass_count < MAX_PASSES;
     VkExtent2D                       area        = { desc->width, desc->height };
     VkRenderingAttachmentInfo        colors[MAX_COLOR_ATTACHMENTS], depth;
@@ -3722,16 +3741,22 @@ Pass *gpu_cmd_begin_graphics(GpuCmd *cmd, const GpuRenderPassDesc *desc)
     memset(p, 0, sizeof *p);
     p->g               = g;
     p->cmd             = cmd->cmd;
+    p->owner_cmd       = cmd;
     p->kind            = PASS_GRAPHICS;
     p->samples         = 1;
     p->state.write_mask = 0xffff;
     p->open            = true;
     p->row             = stats->pass_count;
     p->stat            = counted ? &stats->passes[p->row] : &g->spill;
+    p->timed           = counted && g->in_frame && frame->profiled;
     p->views           = MU_MAX(mu_popcount_u32(desc->view_mask), 1u);
     stats->pass_count += counted;
     memset(p->stat, 0, sizeof *p->stat);
+    p->stat->barriers = cmd->pending_barriers;
+    cmd->pending_barriers = 0;
     snprintf(p->stat->name, sizeof p->stat->name, "%s", desc->name ? desc->name : "graphics");
+    if (p->timed)
+        frame->pass_queries[p->row][0] = timestamp(frame, p->cmd, 1);
 
     for (i = 0; i < desc->color_count; ++i)
     {
@@ -3808,10 +3833,17 @@ Pass *gpu_cmd_begin_graphics(GpuCmd *cmd, const GpuRenderPassDesc *desc)
     return p;
 }
 
-void gpu_cmd_end_graphics(GpuCmd *cmd, Pass *p)
+static void end_graphics_internal(GpuCmd *cmd, Pass *p)
 {
-    MU_ASSERT(cmd && cmd->open && p == &cmd->g->pass && p->open && p->kind == PASS_GRAPHICS);
+    Gpu   *g     = cmd->g;
+    Frame *frame = &g->frames[g->frame_index];
+
+    MU_ASSERT(cmd && cmd->open && p == &g->pass && p->open && p->kind == PASS_GRAPHICS);
+    if (p->scoped)
+        timestamp(frame, p->cmd, p->views);
     vkCmdEndRendering(p->cmd);
+    if (p->timed)
+        frame->pass_queries[p->row][1] = timestamp(frame, p->cmd, 1);
     p->open = false;
 }
 
@@ -3825,6 +3857,375 @@ bool gpu_cmd_end_and_submit(Gpu *g, GpuCmd *cmd)
         timeline_wait(g, g->submitted);
     }
     return true;
+}
+
+static void emit_explicit_barriers(GpuCmd *cmd, GpuEvent ev, bool is_signal, bool is_wait,
+                                   const GpuImgBarrier *imgs, uint32_t img_count,
+                                   const GpuBufBarrier *bufs, uint32_t buf_count)
+{
+    Gpu                   *g = cmd->g;
+    VkImageMemoryBarrier2  vk_imgs[2][MAX_IMAGE_USES];
+    VkBufferMemoryBarrier2 vk_bufs[MAX_BUFFER_USES];
+    uint32_t               ni[2] = { 0, 0 }, nb = 0, i;
+
+    for (i = 0; i < img_count; ++i)
+    {
+        const GpuImgBarrier *b = &imgs[i];
+        ImageSlot           *s = image_slot(g, b->image);
+        uint32_t             bucket = b->by_region ? 1u : 0u;
+        vk_imgs[bucket][ni[bucket]++] = (VkImageMemoryBarrier2){
+            .sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask        = b->src_stage,
+            .srcAccessMask       = b->src_access,
+            .dstStageMask        = b->dst_stage,
+            .dstAccessMask       = b->dst_access,
+            .oldLayout           = b->old_layout,
+            .newLayout           = b->new_layout,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image               = s->image,
+            .subresourceRange    = { s->format.aspect, b->mip, b->mip_count ? b->mip_count : VK_REMAINING_MIP_LEVELS,
+                                     b->layer, b->layer_count ? b->layer_count : VK_REMAINING_ARRAY_LAYERS },
+        };
+    }
+    for (i = 0; i < buf_count; ++i)
+    {
+        const GpuBufBarrier *b = &bufs[i];
+        vk_bufs[nb++] = (VkBufferMemoryBarrier2){
+            .sType               = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+            .srcStageMask        = b->src_stage,
+            .srcAccessMask       = b->src_access,
+            .dstStageMask        = b->dst_stage,
+            .dstAccessMask       = b->dst_access,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .buffer              = buffer_slot(g, b->buffer)->buffer,
+            .offset              = b->offset,
+            .size                = b->size ? b->size : VK_WHOLE_SIZE,
+        };
+    }
+
+    if (is_signal || is_wait)
+    {
+        uint32_t total = ni[0] + ni[1];
+        VkImageMemoryBarrier2 all_imgs[MAX_IMAGE_USES];
+        if (ni[0]) memcpy(all_imgs, vk_imgs[0], ni[0] * sizeof *all_imgs);
+        if (ni[1]) memcpy(all_imgs + ni[0], vk_imgs[1], ni[1] * sizeof *all_imgs);
+        VkDependencyInfo dep = {
+            .sType                    = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .dependencyFlags          = 0,
+            .bufferMemoryBarrierCount = nb,
+            .pBufferMemoryBarriers    = vk_bufs,
+            .imageMemoryBarrierCount  = total,
+            .pImageMemoryBarriers     = all_imgs,
+        };
+        VkEvent vk_ev = g->events[ev.index % 64];
+        if (is_signal)
+            vkCmdSetEvent2(cmd->cmd, vk_ev, &dep);
+        else
+            vkCmdWaitEvents2(cmd->cmd, 1, &vk_ev, &dep);
+        cmd->g->recording->barriers++;
+        cmd->pending_barriers++;
+        return;
+    }
+
+    for (uint32_t bucket = 0; bucket < 2; ++bucket)
+    {
+        uint32_t b_cnt = bucket == 0 ? nb : 0;
+        if (!ni[bucket] && !b_cnt) continue;
+        VkDependencyInfo dep = {
+            .sType                    = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .dependencyFlags          = bucket == 1 ? VK_DEPENDENCY_BY_REGION_BIT : 0,
+            .bufferMemoryBarrierCount = b_cnt,
+            .pBufferMemoryBarriers    = vk_bufs,
+            .imageMemoryBarrierCount  = ni[bucket],
+            .pImageMemoryBarriers     = vk_imgs[bucket],
+        };
+        gpu_cmd_barrier(cmd, &dep);
+    }
+}
+
+Pass *gpu_pass_graphics(GpuCmd *cmd, const GpuGraphicsPass *desc)
+{
+    MU_ASSERT(cmd && cmd->open && !cmd->g->pass.open && desc);
+    uint32_t cc = desc->color_count;
+    if (!cc) while (cc < MAX_COLOR_ATTACHMENTS && HANDLE_VALID(desc->colors[cc].image.image)) ++cc;
+    uint32_t ibc = desc->img_barrier_count;
+    if (!ibc) while (ibc < MAX_IMAGE_USES && HANDLE_VALID(desc->img_barriers[ibc].image)) ++ibc;
+    uint32_t bbc = desc->buf_barrier_count;
+    if (!bbc) while (bbc < MAX_BUFFER_USES && HANDLE_VALID(desc->buf_barriers[bbc].buffer)) ++bbc;
+
+    emit_explicit_barriers(cmd, (GpuEvent){0}, false, false, desc->img_barriers, ibc, desc->buf_barriers, bbc);
+
+    GpuRenderPassDesc rp = {
+        .name = desc->name, .width = desc->width, .height = desc->height,
+        .color_count = cc, .depth = desc->depth,
+        .has_depth = desc->has_depth || HANDLE_VALID(desc->depth.image.image),
+        .view_mask = desc->view_mask,
+    };
+    memcpy(rp.colors, desc->colors, cc * sizeof rp.colors[0]);
+
+    if (cmd->g->debug_utils && desc->name)
+    {
+        VkDebugUtilsLabelEXT label = { .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT, .pLabelName = desc->name };
+        vkCmdBeginDebugUtilsLabelEXT(cmd->cmd, &label);
+    }
+    Pass *p = gpu_cmd_begin_graphics(cmd, &rp);
+    p->labeled = cmd->g->debug_utils && desc->name != NULL;
+    uint64_t state_bits;
+    memcpy(&state_bits, &desc->state, sizeof state_bits);
+    set_state(p, state_bits ? desc->state : draw_state_opaque((uint8_t)p->samples, CULL_NONE));
+    if (HANDLE_VALID(desc->pipe))
+        bind_pipe(p, desc->pipe);
+    return p;
+}
+
+Pass *gpu_pass_compute(GpuCmd *cmd, const GpuComputePass *desc)
+{
+    MU_ASSERT(cmd && cmd->open && !cmd->g->pass.open && desc);
+    uint32_t ibc = desc->img_barrier_count;
+    if (!ibc) while (ibc < MAX_IMAGE_USES && HANDLE_VALID(desc->img_barriers[ibc].image)) ++ibc;
+    uint32_t bbc = desc->buf_barrier_count;
+    if (!bbc) while (bbc < MAX_BUFFER_USES && HANDLE_VALID(desc->buf_barriers[bbc].buffer)) ++bbc;
+
+    emit_explicit_barriers(cmd, (GpuEvent){0}, false, false, desc->img_barriers, ibc, desc->buf_barriers, bbc);
+
+    if (cmd->g->debug_utils && desc->name)
+    {
+        VkDebugUtilsLabelEXT label = { .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT, .pLabelName = desc->name };
+        vkCmdBeginDebugUtilsLabelEXT(cmd->cmd, &label);
+    }
+    Pass *p = gpu_cmd_begin_compute(cmd, desc->pipe);
+    p->labeled = cmd->g->debug_utils && desc->name != NULL;
+    if (desc->name)
+        snprintf(p->stat->name, sizeof p->stat->name, "%s", desc->name);
+    return p;
+}
+
+void pass_end(Pass *p)
+{
+    MU_ASSERT(p && p->open);
+    if (p->defer_end)
+    {
+        PassEndFn end_fn = p->defer_end;
+        void     *user   = p->defer_user;
+        end_fn(p, user);
+        return;
+    }
+    GpuCmd *cmd     = p->owner_cmd;
+    bool    labeled = p->labeled;
+    MU_ASSERT(cmd && cmd->open);
+    if (p->kind == PASS_GRAPHICS)
+        end_graphics_internal(cmd, p);
+    else
+        end_compute_internal(cmd, p);
+    if (labeled)
+        vkCmdEndDebugUtilsLabelEXT(cmd->cmd);
+}
+
+GpuEvent gpu_event_create(Gpu *g)
+{
+    for (uint32_t i = 1; i < 64; ++i)
+    {
+        if (g->events[i]) continue;
+        VkEventCreateInfo info = { .sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO, .flags = VK_EVENT_CREATE_DEVICE_ONLY_BIT };
+        VK_CHECK(vkCreateEvent(g->device, &info, NULL, &g->events[i]));
+        g->event_gen[i] = g->event_gen[i] ? g->event_gen[i] + 1u : 1u;
+        return (GpuEvent){ i, g->event_gen[i] };
+    }
+    gpu_fatal("out of event slots");
+    return (GpuEvent){0};
+}
+
+void gpu_event_destroy(Gpu *g, GpuEvent ev)
+{
+    MU_ASSERT(ev.index && ev.index < 64 && g->event_gen[ev.index] == ev.gen);
+    vkDestroyEvent(g->device, g->events[ev.index], NULL);
+    g->events[ev.index] = VK_NULL_HANDLE;
+}
+
+void gpu_cmd_signal_event(GpuCmd *cmd, GpuEvent ev,
+                          const GpuImgBarrier *imgs, uint32_t img_count,
+                          const GpuBufBarrier *bufs, uint32_t buf_count)
+{
+    MU_ASSERT(cmd && cmd->open && !cmd->g->pass.open && ev.index && ev.index < 64 && cmd->g->event_gen[ev.index] == ev.gen);
+    emit_explicit_barriers(cmd, ev, true, false, imgs, img_count, bufs, buf_count);
+}
+
+void gpu_cmd_wait_event(GpuCmd *cmd, GpuEvent ev,
+                        const GpuImgBarrier *imgs, uint32_t img_count,
+                        const GpuBufBarrier *bufs, uint32_t buf_count)
+{
+    MU_ASSERT(cmd && cmd->open && !cmd->g->pass.open && ev.index && ev.index < 64 && cmd->g->event_gen[ev.index] == ev.gen);
+    emit_explicit_barriers(cmd, ev, false, true, imgs, img_count, bufs, buf_count);
+}
+
+Pass *pass_open_deferred(Gpu *g, PassKind kind, uint32_t width, uint32_t height,
+                         PassDeferFn emit, PassEndFn on_end, void *user)
+{
+    MU_ASSERT(g && !g->defer_pass.open && emit);
+    memset(&g->defer_pass, 0, sizeof g->defer_pass);
+    g->defer_pass.g          = g;
+    g->defer_pass.kind       = kind;
+    g->defer_pass.area       = (VkExtent2D){ width, height };
+    g->defer_pass.open       = true;
+    g->defer_pass.defer_emit = emit;
+    g->defer_pass.defer_end  = on_end;
+    g->defer_pass.defer_user = user;
+    return &g->defer_pass;
+}
+
+void pass_close_deferred(Pass *p)
+{
+    MU_ASSERT(p && p == &p->g->defer_pass && p->open);
+    p->open       = false;
+    p->defer_emit = NULL;
+    p->defer_end  = NULL;
+    p->defer_user = NULL;
+}
+
+GpuHeapInfo gpu_image_mem_reqs(Gpu *g, const ImageDesc *desc)
+{
+    FormatInfo f = g->formats[desc->format];
+    bool depth_format = (f.aspect & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
+    uint32_t w = desc->width ? desc->width : MU_MAX(g->info.width >> desc->frame_shift, 1u);
+    uint32_t h = desc->height ? desc->height : MU_MAX(g->info.height >> desc->frame_shift, 1u);
+    uint32_t m = desc->mips ? desc->mips : 1u;
+    if (!desc->width && desc->mips > 1)
+        m = MU_MIN(desc->mips, 32u - mu_leading_zeroes_u32(MU_MAX(w, h)));
+    VkImageCreateInfo info = {
+        .sType       = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .flags       = VK_IMAGE_CREATE_ALIAS_BIT,
+        .imageType   = desc->depth > 1 ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D,
+        .format      = f.vk,
+        .extent      = { w, h, MU_MAX(desc->depth, 1u) },
+        .mipLevels   = MU_MAX(m, 1u),
+        .arrayLayers = MU_MAX(desc->layers, 1u),
+        .samples     = MU_MAX((uint32_t)desc->samples, 1u),
+        .tiling      = VK_IMAGE_TILING_OPTIMAL,
+        .usage       = (desc->usage & IMG_SAMPLED ? VK_IMAGE_USAGE_SAMPLED_BIT : 0)
+                     | (desc->usage & IMG_STORAGE ? VK_IMAGE_USAGE_STORAGE_BIT : 0)
+                     | (desc->usage & IMG_XFER_SRC ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0)
+                     | (desc->usage & IMG_XFER_DST ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : 0)
+                     | (desc->usage & IMG_ATTACH ? (depth_format ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) : 0)
+                     | (desc->transient ? VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT : 0),
+    };
+    VkImage img = VK_NULL_HANDLE;
+    VkMemoryRequirements req = { 0 };
+    VK_CHECK(vkCreateImage(g->device, &info, NULL, &img));
+    vkGetImageMemoryRequirements(g->device, img, &req);
+    vkDestroyImage(g->device, img, NULL);
+    return (GpuHeapInfo){ req.size, req.alignment, req.memoryTypeBits };
+}
+
+GpuAliasHeap *gpu_alias_heap_create(Gpu *g, uint64_t size, uint32_t memory_type_bits, bool prefer_lazy)
+{
+    GpuAliasHeap *heap = MU_CALLOC(1, sizeof *heap);
+    VkMemoryRequirements req = { .size = MU_MAX(size, (uint64_t)4096), .memoryTypeBits = memory_type_bits ? memory_type_bits : UINT32_MAX };
+    heap->memory = memory_allocate(g, req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                   prefer_lazy ? VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT : 0, false);
+    heap->size   = req.size;
+    return heap;
+}
+
+void gpu_alias_heap_destroy(Gpu *g, GpuAliasHeap *heap)
+{
+    if (!heap) return;
+    retire(g)->memory = heap->memory;
+    MU_FREE(heap);
+}
+
+Image gpu_image_create_aliased(Gpu *g, const ImageDesc *desc, GpuAliasHeap *heap, uint64_t offset)
+{
+    ImageSub   whole;
+    ImageSlot *s;
+    uint32_t   index;
+
+    MU_ASSERT(!g->upload.open && !g->pass.open && heap);
+    MU_ASSERT(g->formats[desc->format].vk && desc->mips <= MAX_MIPS && !desc->width == !desc->height && desc->frame_shift < 32);
+    if (!mu_id_pool_create_id(&g->image_ids, &index))
+        gpu_fatal("all %d image slots are in use", MAX_IMAGES);
+    s          = &g->images[index];
+    s->format  = g->formats[desc->format];
+    s->desc    = *desc;
+    s->follows = !desc->width;
+    snprintf(s->name, sizeof s->name, "%.47s", desc->name ? desc->name : "");
+    s->desc.name = desc->name ? s->name : NULL;
+    image_build(g, s, heap, offset);
+    whole = (ImageSub){ .image = { index, s->gen }, .mip_count = (uint16_t)s->mips, .layer_count = (uint16_t)s->layers };
+    image_view(g, s, whole, s->format.aspect);
+    return whole.image;
+}
+
+uint32_t gpu_reserve_sampled_slot(Gpu *g)
+{
+    uint32_t id = 0;
+    if (!mu_id_pool_create_id(&g->sampled_ids, &id))
+        gpu_fatal("all %u sampled image descriptors are in use", g->info.max_sampled_images);
+    return id;
+}
+
+void gpu_free_sampled_slot(Gpu *g, uint32_t id)
+{
+    if (!id) return;
+    Retired *r = retire(g);
+    r->view_count     = 1;
+    r->sampled_ids[0] = id;
+}
+
+uint32_t gpu_reserve_storage_slot(Gpu *g)
+{
+    uint32_t id = 0;
+    if (!mu_id_pool_create_id(&g->storage_ids, &id))
+        gpu_fatal("all %u storage image descriptors are in use", g->info.max_storage_images);
+    return id;
+}
+
+void gpu_free_storage_slot(Gpu *g, uint32_t id)
+{
+    if (!id) return;
+    Retired *r = retire(g);
+    r->view_count     = 1;
+    r->storage_ids[0] = id;
+}
+
+void gpu_write_sampled_slot(Gpu *g, uint32_t id, ImageSub sub)
+{
+    ImageSlot *s = image_slot(g, sub.image);
+    bool depth_format = (s->format.aspect & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
+    ImageView *v = image_view(g, s, sub, depth_format ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT);
+    descriptor_write(g, BIND_SAMPLED_IMAGES, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, id, (VkDescriptorImageInfo){
+        .imageView   = v->view,
+        .imageLayout = depth_format ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    });
+}
+
+void gpu_write_storage_slot(Gpu *g, uint32_t id, ImageSub sub)
+{
+    ImageSlot *s = image_slot(g, sub.image);
+    ImageView *v = image_view(g, s, sub, s->format.aspect);
+    descriptor_write(g, BIND_STORAGE_IMAGES, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, id, (VkDescriptorImageInfo){
+        .imageView   = v->view,
+        .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+    });
+}
+
+void pass_replay_cmd(Pass *dst, const GpuPassCmd *cmd)
+{
+    switch (cmd->op) {
+    case GPU_OP_BIND_PIPE:          bind_pipe(dst, cmd->pipe); break;
+    case GPU_OP_SET_STATE:          set_state(dst, cmd->state); break;
+    case GPU_OP_SET_VIEWPORT:       set_viewport(dst, cmd->vp[0], cmd->vp[1], cmd->vp[2], cmd->vp[3]); break;
+    case GPU_OP_SET_SCISSOR:        set_scissor(dst, cmd->sc[0], cmd->sc[1], (uint32_t)cmd->sc[2], (uint32_t)cmd->sc[3]); break;
+    case GPU_OP_DRAW:               draw(dst, cmd->push, cmd->u[0], cmd->u[1]); break;
+    case GPU_OP_DRAW_INDEXED:       draw_indexed(dst, cmd->push, cmd->u[0], cmd->u[1]); break;
+    case GPU_OP_DRAW_INDIRECT:      draw_indirect(dst, cmd->push, cmd->ranges[0], cmd->u[0], cmd->u[1]); break;
+    case GPU_OP_DRAW_INDIRECT_COUNT:draw_indirect_count(dst, cmd->push, cmd->ranges[0], cmd->ranges[1], cmd->u[0], cmd->u[1]); break;
+    case GPU_OP_DISPATCH:           dispatch(dst, cmd->push, cmd->u[0], cmd->u[1], cmd->u[2]); break;
+    case GPU_OP_DISPATCH_INDIRECT:  dispatch_indirect(dst, cmd->push, cmd->ranges[0]); break;
+    case GPU_OP_PASS_NOTE:          pass_note(dst, cmd->note); break;
+    case GPU_OP_PASS_SCOPE:         pass_scope(dst, cmd->label); break;
+    }
 }
 
 /* ============================================================================

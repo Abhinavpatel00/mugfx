@@ -18,154 +18,321 @@ static DataSpan read_spv(const char *path) {
     return (DataSpan){ .data = buf, .size = (size_t)sz };
 }
 
-static void record_clear_pass(Pass *p, void *user) {
-    Pipe pipe = *(Pipe *)user;
-    bind_pipe(p, pipe);
-    draw(p, SPAN_NIL, 3, 1);
-}
-
-static void record_compute_pass(Pass *p, void *user) {
-    struct { ImageSub img; Range buf; } *ctx = user;
-    bind_storage_image(p, ctx->img);
-    bind_storage_buffer(p, ctx->buf);
-    dispatch(p, SPAN_NIL, 4, 4, 1);
-}
-
-static void record_dead_pass(Pass *p, void *user) {
-    (void)p;
-    *(bool *)user = true;
+static bool file_nonempty(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fclose(f);
+    return sz > 0;
 }
 
 int main(int argc, char **argv) {
-    assert(argc == 4);
+    assert(argc == 6);
     Gpu *g = gpu_create(&(GpuDesc){ .enable_validation = true });
     assert(g);
 
-    DataSpan vs_spv = read_spv(argv[1]);
-    DataSpan fs_spv = read_spv(argv[2]);
-    DataSpan cs_spv = read_spv(argv[3]);
+    DataSpan vs_spv   = read_spv(argv[1]);
+    DataSpan fs_spv   = read_spv(argv[2]);
+    DataSpan gbuf_spv = read_spv(argv[3]);
+    DataSpan tile_spv = read_spv(argv[4]);
+    DataSpan cs_spv   = read_spv(argv[5]);
 
-    ShaderId vs = shader_load(g, &(ShaderDesc){ .code = vs_spv, .stage = STAGE_VERTEX, .entry = "main" });
-    ShaderId fs = shader_load(g, &(ShaderDesc){ .code = fs_spv, .stage = STAGE_FRAGMENT, .entry = "main" });
-    ShaderId cs = shader_load(g, &(ShaderDesc){ .code = cs_spv, .stage = STAGE_COMPUTE, .entry = "main" });
-    assert(vs && fs && cs);
+    ShaderId vs      = shader_load_code(g, vs_spv, STAGE_VERTEX);
+    ShaderId fs      = shader_load_code(g, fs_spv, STAGE_FRAGMENT);
+    ShaderId gbuf_fs = shader_load_code(g, gbuf_spv, STAGE_FRAGMENT);
+    ShaderId tile_fs = shader_load_code(g, tile_spv, STAGE_FRAGMENT);
+    ShaderId cs      = shader_load_code(g, cs_spv, STAGE_COMPUTE);
+    assert(vs && fs && gbuf_fs && tile_fs && cs);
 
     Pipe gfx_pipe = pipe_create(g, &(PipeDesc){
         .vertex = vs, .fragment = fs,
         .format = { .color_count = 1, .colors = { FMT_RGBA8_UNORM } },
-        .state = { .samples = SC_1, .write_mask = 0xF }
+        .state  = draw_state_opaque(SC_1, CULL_NONE)
+    });
+    Pipe hdr_pipe = pipe_create(g, &(PipeDesc){
+        .vertex = vs, .fragment = fs,
+        .format = { .color_count = 1, .colors = { FMT_RGBA16F } },
+        .state  = draw_state_opaque(SC_1, CULL_NONE)
+    });
+    PassFormat merged_fmt = {
+        .color_count = 2,
+        .colors      = { FMT_RGBA8_UNORM, FMT_RGBA8_UNORM },
+        .subpass_count = 2,
+        .subpass_color_masks = { 0x3, 0x2 },
+        .subpass_input_masks = { 0x0, 0x1 },
+    };
+    PassFormat fmt_sub0 = merged_fmt;
+    fmt_sub0.subpass_index = 0;
+    fmt_sub0.input_attachment_mask = 0x0;
+    Pipe gbuf_pipe = pipe_create(g, &(PipeDesc){
+        .vertex = vs, .fragment = gbuf_fs,
+        .format = fmt_sub0,
+        .state  = draw_state_opaque(SC_1, CULL_NONE)
+    });
+    PassFormat fmt_sub1 = merged_fmt;
+    fmt_sub1.subpass_index = 1;
+    fmt_sub1.input_attachment_mask = 0x1;
+    Pipe tile_pipe = pipe_create(g, &(PipeDesc){
+        .vertex = vs, .fragment = tile_fs,
+        .format = fmt_sub1,
+        .state  = draw_state_opaque(SC_1, CULL_NONE)
     });
     Pipe comp_pipe = pipe_create(g, &(PipeDesc){ .compute = cs });
-    assert(HANDLE_VALID(gfx_pipe) && HANDLE_VALID(comp_pipe));
+    assert(HANDLE_VALID(gfx_pipe) && HANDLE_VALID(hdr_pipe) && HANDLE_VALID(gbuf_pipe) &&
+           HANDLE_VALID(tile_pipe) && HANDLE_VALID(comp_pipe));
+    assert(gpu_pipe_is_graphics(g, gfx_pipe));
+    assert(!gpu_pipe_is_graphics(g, comp_pipe));
 
-    // 1. Test explicit manual-barrier HAL path directly via vk_mobile.h
+    Sampler samp = sampler_create(g, &(SamplerDesc){
+        .min_filter = FILT_LINEAR, .mag_filter = FILT_LINEAR, .mip_filter = FILT_NEAREST,
+        .addr_u = ADDR_CLAMP, .addr_v = ADDR_CLAMP, .addr_w = ADDR_CLAMP
+    });
+    assert(HANDLE_VALID(samp));
+
+    // 1. Test overhauled manual HAL: gpu_pass_graphics + gpu_bar_* + gpu_attach_* + pass_end + GpuEvent
     Image manual_img = image_create(g, &(ImageDesc){
-        .width = 4, .height = 4, .format = FMT_RGBA8_UNORM,
+        .width = 8, .height = 8, .format = FMT_RGBA8_UNORM,
         .usage = IMG_ATTACH | IMG_SAMPLED | IMG_XFER_SRC
     });
-    assert(HANDLE_VALID(manual_img));
+    Image manual_out = image_create(g, &(ImageDesc){
+        .width = 8, .height = 8, .format = FMT_RGBA8_UNORM,
+        .usage = IMG_STORAGE | IMG_SAMPLED
+    });
+    assert(HANDLE_VALID(manual_img) && HANDLE_VALID(manual_out));
+
+    GpuEvent split_ev = gpu_event_create(g);
+    assert(split_ev.index != 0);
+
     GpuCmd *cmd = gpu_cmd_begin(g);
     assert(cmd);
-    VkImageMemoryBarrier2 pre = {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-        .srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
-        .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-        .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-        .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .image = gpu_raw_image(g, manual_img),
-        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
-    };
-    gpu_cmd_barrier(cmd, &(VkDependencyInfo){
-        .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-        .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &pre
-    });
-    Pass *gp = gpu_cmd_begin_graphics(cmd, &(GpuRenderPassDesc){
-        .width = 4, .height = 4, .color_count = 1,
-        .colors = { { .image = SUB(manual_img), .load = VM_CLEAR, .store = VM_STORE,
-                      .initial_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                      .final_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                      .clear = { 0.25f, 0.5f, 0.75f, 1.0f } } }
+    Pass *gp = gpu_pass_graphics(cmd, &(GpuGraphicsPass){
+        .name   = "manual_clear",
+        .pipe   = gfx_pipe,
+        .colors = { gpu_attach_clear(manual_img, 0.25f, 0.5f, 0.75f, 1.0f) },
+        .img_barriers = { gpu_bar_undefined_to_color(manual_img) },
     });
     assert(gp);
-    bind_pipe(gp, gfx_pipe);
     draw(gp, SPAN_NIL, 3, 1);
-    gpu_cmd_end_graphics(cmd, gp);
-    assert(gpu_cmd_end_and_submit(g, cmd));
+    pass_end(gp);
 
-    // 2. Test fg_mobile.h frame graph: dead pass culling + graphics + compute
-    Image out_img = image_create(g, &(ImageDesc){
-        .width = 4, .height = 4, .format = FMT_RGBA8_UNORM,
-        .usage = IMG_STORAGE | IMG_XFER_SRC
+    GpuImgBarrier split_bar[2] = {
+        gpu_bar_color_to_sampled(manual_img, STAGE_COMPUTE),
+        gpu_bar_to_storage_write(manual_out, STAGE_COMPUTE),
+    };
+    gpu_cmd_signal_event(cmd, split_ev, split_bar, 2, NULL, 0);
+    gpu_cmd_wait_event(cmd, split_ev, split_bar, 2, NULL, 0);
+
+    Pass *cp = gpu_pass_compute(cmd, &(GpuComputePass){
+        .name = "manual_copy",
+        .pipe = comp_pipe,
+    });
+    assert(cp);
+    bind_sampled_image(cp, SUB(manual_img));
+    bind_sampler(cp, samp);
+    bind_storage_image(cp, SUB(manual_out));
+    dispatch(cp, SPAN_NIL, 8, 8, 1);
+    pass_end(cp);
+    assert(gpu_cmd_end_and_submit(g, cmd));
+    gpu_event_destroy(g, split_ev);
+
+    // 2. Test zero-bindless fg_mobile.h over 4 frames:
+    //    - Dead pass culling + dead attachment STORE_DISCARD
+    //    - TBDR subpass fusion (gbuffer -> tile_composite via FG_READ_TILE_INPUT)
+    //    - Disjoint-lifetime cross-format GpuAliasHeap aliasing (gbuf_color aliases with late_rt RGBA16F)
+    //    - Read Access Group RAR barrier skip (comp_read_a + comp_read_b reading tonemap_rt)
+    //    - Steady-state plan cache hits on f >= 1 + immediate fg_image(fg, ...) handles
+    Image out_img_a = image_create(g, &(ImageDesc){
+        .width = 64, .height = 64, .format = FMT_RGBA8_UNORM, .usage = IMG_STORAGE | IMG_XFER_SRC
+    });
+    Image out_img_b = image_create(g, &(ImageDesc){
+        .width = 64, .height = 64, .format = FMT_RGBA8_UNORM, .usage = IMG_STORAGE | IMG_XFER_SRC
     });
     Buffer out_buf = buffer_device(g, 64);
-    assert(HANDLE_VALID(out_img) && HANDLE_VALID(out_buf));
+    assert(HANDLE_VALID(out_img_a) && HANDLE_VALID(out_img_b) && HANDLE_VALID(out_buf));
 
     Fg *fg = fg_create(g);
     assert(fg);
     FgStats stats = {0};
-    for (int f = 0; f < 2; ++f) {
-        fg_begin(fg);
+
+    for (int f = 0; f < 4; ++f) {
+        fg_begin_desc(fg, &(FgDesc){ .name = "mobile_frame", .sched_mode = FG_SCHED_DECLARED });
 
         FgImage dead_img = fg_transient_image(fg, &(ImageDesc){
-            .width = 4, .height = 4, .format = FMT_RGBA8_UNORM, .usage = IMG_ATTACH | IMG_SAMPLED
+            .width = 64, .height = 64, .format = FMT_RGBA8_UNORM, .usage = IMG_ATTACH | IMG_SAMPLED
         });
-        FgImage fg_color = fg_transient_image(fg, &(ImageDesc){
-            .width = 4, .height = 4, .format = FMT_RGBA8_UNORM, .usage = IMG_ATTACH | IMG_SAMPLED
+        FgImage early_rt = fg_transient_image(fg, &(ImageDesc){
+            .width = 64, .height = 64, .format = FMT_RGBA8_UNORM, .usage = IMG_ATTACH | IMG_SAMPLED
         });
-        FgImage fg_out_img = fg_import_image(fg, out_img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, false);
+        FgImage gbuf_color = fg_transient_image(fg, &(ImageDesc){
+            .width = 64, .height = 64, .format = FMT_RGBA8_UNORM, .usage = IMG_ATTACH | IMG_INPUT_ATTACH
+        });
+        FgImage tonemap_rt = fg_transient_image(fg, &(ImageDesc){
+            .width = 64, .height = 64, .format = FMT_RGBA8_UNORM, .usage = IMG_ATTACH | IMG_SAMPLED
+        });
+        FgImage late_rt = fg_transient_image(fg, &(ImageDesc){
+            .width = 64, .height = 64, .format = FMT_RGBA16F, .usage = IMG_ATTACH | IMG_SAMPLED
+        });
+        FgImage fg_out_a = fg_import_image(fg, out_img_a, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, false);
+        FgImage fg_out_b = fg_import_image(fg, out_img_b, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, false);
         FgBuffer fg_out_buf = fg_import_buffer(fg, out_buf, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0);
 
-        bool dead_ran = false;
-        assert(fg_add_pass(fg, &(FgPassDesc){
-            .name = "dead_pass", .graphics = true, .width = 4, .height = 4,
-            .color_count = 1,
-            .colors = { { .image = dead_img, .load = VM_CLEAR, .clear = { 1, 0, 0, 1 } } },
-            .record = record_dead_pass, .user = &dead_ran
-        }));
-        assert(fg_add_pass(fg, &(FgPassDesc){
-            .name = "clear_pass", .graphics = true, .width = 4, .height = 4,
-            .color_count = 1,
-            .colors = { { .image = fg_color, .load = VM_CLEAR, .clear = { 0, 1, 0, 1 } } },
-            .record = record_clear_pass, .user = &gfx_pipe
-        }));
+        // Immediate handles valid before fg_compile/fg_execute (no bindless!)
+        assert(HANDLE_VALID(fg_image(fg, gbuf_color)));
+        assert(HANDLE_VALID(fg_image(fg, tonemap_rt)));
+        assert(HANDLE_VALID(fg_image(fg, late_rt)));
 
-        struct { ImageSub img; Range buf; } comp_ctx = {
-            .img = SUB(out_img), .buf = RANGE_AT(out_buf, 0, 64)
-        };
-        assert(fg_add_pass(fg, &(FgPassDesc){
-            .name = "compute_pass", .graphics = false, .compute_pipe = comp_pipe,
-            .image_count = 2,
-            .images = {
-                { .image = fg_color, .access = FG_READ_SAMPLED, .stages = STAGE_COMPUTE },
-                { .image = fg_out_img, .access = FG_WRITE_STORAGE, .stages = STAGE_COMPUTE }
+        Pass *p = fg_pass(fg, &(FgPassDesc){
+            .name   = "dead_pass",
+            .pipe   = gfx_pipe,
+            .colors = { fg_attach_clear(dead_img, 1, 0, 0, 1) },
+        });
+        assert(p);
+        draw(p, SPAN_NIL, 3, 1);
+        pass_end(p);
+
+        p = fg_pass(fg, &(FgPassDesc){
+            .name   = "early_pass",
+            .pipe   = gfx_pipe,
+            .colors = { fg_attach_clear(early_rt, 0.3f, 0.3f, 0.3f, 1.0f) },
+        });
+        assert(p);
+        draw(p, SPAN_NIL, 3, 1);
+        pass_end(p);
+
+        p = fg_pass(fg, &(FgPassDesc){
+            .name   = "gbuffer_pass",
+            .pipe   = gbuf_pipe,
+            .colors = {
+                fg_attach_clear(gbuf_color, 0.2f, 0.4f, 0.6f, 1.0f),
+                fg_attach_clear(tonemap_rt, 0.0f, 0.0f, 0.0f, 1.0f),
             },
-            .buffer_count = 1,
-            .buffers = { { .buffer = fg_out_buf, .access = FG_WRITE_STORAGE, .stages = STAGE_COMPUTE } },
-            .record = record_compute_pass, .user = &comp_ctx
-        }));
+            .images = { fg_use_sampled(early_rt) },
+        });
+        assert(p);
+        draw(p, SPAN_NIL, 3, 1);
+        pass_end(p);
 
-        assert(fg_compile_and_execute(fg, &stats));
-        assert(!dead_ran);
-        assert(HANDLE_VALID(fg_image_handle(fg, fg_color)));
-        assert(stats.passes_culled == 1 && stats.passes_submitted == 2);
-        if (f > 0) assert(stats.transient_allocations == 0 && stats.transient_reuses >= 1);
+        p = fg_pass(fg, &(FgPassDesc){
+            .name   = "tile_composite",
+            .pipe   = tile_pipe,
+            .colors = {
+                fg_attach_load(gbuf_color),
+                fg_attach_load(tonemap_rt),
+            },
+            .images = { fg_use_tile_input(gbuf_color) },
+        });
+        assert(p);
+        bind_tile_input(p, 0, SUB(fg_image(fg, gbuf_color)));
+        draw(p, SPAN_NIL, 3, 1);
+        pass_end(p);
+
+        // Two consecutive compute readers of tonemap_rt -> Read Access Group skips RAR barrier
+        p = fg_pass(fg, &(FgPassDesc){
+            .name   = "compute_read_a",
+            .pipe   = comp_pipe,
+            .images = {
+                fg_use_sampled_stages(tonemap_rt, STAGE_COMPUTE),
+                fg_use_storage_write(fg_out_a, STAGE_COMPUTE),
+            },
+            .buffers = { fg_use_storage_buf(fg_out_buf, FG_WRITE_STORAGE, STAGE_COMPUTE) },
+        });
+        assert(p);
+        bind_sampled_image(p, SUB(fg_image(fg, tonemap_rt)));
+        bind_sampler(p, samp);
+        bind_storage_image(p, SUB(fg_image(fg, fg_out_a)));
+        dispatch(p, SPAN_NIL, 8, 8, 1);
+        pass_end(p);
+
+        // Uses late_rt (RGBA16F) AFTER gbuf_color is dead -> aliases gbuf_color's heap!
+        p = fg_pass(fg, &(FgPassDesc){
+            .name   = "late_fx_pass",
+            .pipe   = hdr_pipe,
+            .colors = { fg_attach_clear(late_rt, 0.1f, 0.2f, 0.3f, 1.0f) },
+        });
+        assert(p);
+        draw(p, SPAN_NIL, 3, 1);
+        pass_end(p);
+
+        p = fg_pass(fg, &(FgPassDesc){
+            .name   = "compute_read_b",
+            .pipe   = comp_pipe,
+            .images = {
+                fg_use_sampled_stages(tonemap_rt, STAGE_COMPUTE),
+                fg_use_sampled_stages(late_rt, STAGE_COMPUTE),
+                fg_use_storage_write(fg_out_b, STAGE_COMPUTE),
+            },
+        });
+        assert(p);
+        bind_sampled_image(p, SUB(fg_image(fg, tonemap_rt)));
+        bind_sampler(p, samp);
+        bind_storage_image(p, SUB(fg_image(fg, fg_out_b)));
+        dispatch(p, SPAN_NIL, 8, 8, 1);
+        pass_end(p);
+
+        assert(fg_execute(fg, &stats));
+        assert(stats.passes_culled == 1);
+        assert(stats.passes_submitted == 6);
+        assert(stats.subpasses_merged == 1);
+        assert(stats.alias_heaps >= 1);
+        assert(stats.rar_barriers_skipped >= 1);
+        assert(stats.transient_aliased_bytes < stats.transient_unaliased_bytes);
+        if (f == 0) {
+            assert(!stats.plan_cache_hit && stats.transient_reuses >= 1);
+        } else {
+            assert(stats.plan_cache_hit && stats.transient_allocations == 0);
+        }
+        if (f == 1) {
+            fg_dump_plan(fg, stdout);
+            fg_dump_json(fg, "/tmp/fg_mobile_plan.json");
+            fg_emit_c(fg, "/tmp/fg_mobile_emitted.c");
+            assert(file_nonempty("/tmp/fg_mobile_plan.json"));
+            assert(file_nonempty("/tmp/fg_mobile_emitted.c"));
+        }
     }
-    printf("fg_mobile passed: submitted=%u culled=%u batches=%u img_barriers=%u buf_barriers=%u reuses=%u\n",
-           stats.passes_submitted, stats.passes_culled, stats.barrier_batches,
-           stats.image_barriers, stats.buffer_barriers, stats.transient_reuses);
+
+    // 3. Test FG_SCHED_EXPLICIT: keeps dead passes unculled
+    {
+        fg_begin_desc(fg, &(FgDesc){ .name = "explicit_mode", .sched_mode = FG_SCHED_EXPLICIT });
+        FgImage dead_img = fg_transient_image(fg, &(ImageDesc){
+            .width = 64, .height = 64, .format = FMT_RGBA8_UNORM, .usage = IMG_ATTACH | IMG_SAMPLED
+        });
+        Pass *p = fg_pass(fg, &(FgPassDesc){
+            .name   = "explicit_clear",
+            .pipe   = gfx_pipe,
+            .colors = { fg_attach_clear(dead_img, 1, 0, 0, 1) },
+        });
+        assert(p);
+        draw(p, SPAN_NIL, 3, 1);
+        pass_end(p);
+        FgStats est = {0};
+        assert(fg_execute(fg, &est));
+        assert(est.passes_culled == 0 && est.passes_submitted == 1);
+    }
+
+    printf("fg_mobile passed: submitted=%u culled=%u merged=%u heaps=%u rar_skip=%u saved=%lluB->%lluB\n",
+           stats.passes_submitted, stats.passes_culled, stats.subpasses_merged,
+           stats.alias_heaps, stats.rar_barriers_skipped,
+           (unsigned long long)stats.transient_unaliased_bytes,
+           (unsigned long long)stats.transient_aliased_bytes);
 
     fg_destroy(fg);
+    sampler_destroy(g, samp);
     image_destroy(g, manual_img);
-    image_destroy(g, out_img);
+    image_destroy(g, manual_out);
+    image_destroy(g, out_img_a);
+    image_destroy(g, out_img_b);
     buffer_destroy(g, out_buf);
     pipe_destroy(g, gfx_pipe);
+    pipe_destroy(g, hdr_pipe);
+    pipe_destroy(g, gbuf_pipe);
+    pipe_destroy(g, tile_pipe);
     pipe_destroy(g, comp_pipe);
     assert(gpu_try_destroy(g));
     free((void *)vs_spv.data);
     free((void *)fs_spv.data);
+    free((void *)gbuf_spv.data);
+    free((void *)tile_spv.data);
     free((void *)cs_spv.data);
     return 0;
 }

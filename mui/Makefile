@@ -64,10 +64,14 @@ open("src/internal/mui_shaders_spv.h","w").write("/* Generated via glslangValida
 $(VK_LIB):
 	$(MAKE) -C $(ROOT)/mobile libvk_mobile.a
 
-src/%.o: src/%.c $(HEADERS)
+BUILD_DIR := build
+OBJS      := $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(CORE_SRCS) $(PLAT_SRC))
+
+$(BUILD_DIR)/%.o: src/%.c $(HEADERS)
+	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-libmui.a: $(CORE_SRCS:.c=.o) $(PLAT_SRC:.c=.o)
+libmui.a: $(OBJS)
 	$(AR) rcs $@ $^
 
 gallery: examples/gallery.c libmui.a $(VK_LIB) $(HEADERS)
@@ -83,4 +87,4 @@ run: gallery
 	./gallery
 
 clean:
-	rm -f libmui.a gallery test_mui src/*.o src/platform/*.o examples/*.o tests/*.o
+	rm -rf $(BUILD_DIR) libmui.a gallery test_mui src/*.o src/platform/*.o examples/*.o tests/*.o

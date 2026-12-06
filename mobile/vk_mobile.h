@@ -258,30 +258,44 @@ typedef enum StageFlags {
     STAGE_COMPUTE      = 1u << 4,   // compute shader
     STAGE_TRANSFER     = 1u << 5,
     STAGE_TASK         = 1u << 6,
-    STAGE_MESH         = 1u << 7
+    STAGE_MESH         = 1u << 7,
+    STAGE_COLOR_OUT    = 1u << 8,
+    STAGE_EARLY_Z      = 1u << 9,
+    STAGE_LATE_Z       = 1u << 10,
+    STAGE_ALL_GRAPHICS = STAGE_VERTEX | STAGE_FRAGMENT | STAGE_TASK | STAGE_MESH,
+    STAGE_ALL_SHADERS  = STAGE_ALL_GRAPHICS | STAGE_COMPUTE
 } StageFlags;
 
-_Static_assert(STAGE_MESH <= 0xFF, "defined stage bits fit in one byte");
+typedef StageFlags ShaderStage;
 
-// VM_CLEAR or VM_DONT_CARE can avoid loading prior attachment contents.
+_Static_assert(STAGE_MESH <= 0xFF, "shader stage bits fit in one byte");
+
+// Canonical Load/Store enums shared across Desktop & Mobile (VM_* aliases preserved).
 typedef enum VmLoad {
-    VM_LOAD,
-    VM_CLEAR,
-    VM_DONT_CARE
+    LOAD_KEEP = 0,
+    LOAD_CLEAR,
+    LOAD_DISCARD,
+    VM_LOAD = LOAD_KEEP,
+    VM_CLEAR = LOAD_CLEAR,
+    VM_DONT_CARE = LOAD_DISCARD,
+    LOAD = LOAD_KEEP,
+    CLEAR = LOAD_CLEAR,
+    DONT_CARE = LOAD_DISCARD
 } VmLoad;
 
-// Attachment store/final-layout policy:
-// VM_STORE: preserve for sampling; swapchain images transition to PRESENT.
-// VM_STORE_ATTACH: preserve in an appropriate attachment layout.
-// VM_STORE_DISCARD: contents need not be preserved. This does not remove
-// dependencies on prior readers/writers or guarantee zero external traffic.
-// Render-pass finalLayout does not replace memory dependencies. Transition
-// costs and supported layouts depend on device, format, and usage.
+typedef VmLoad Load;
+
 typedef enum VmStore {
-    VM_STORE,
-    VM_STORE_ATTACH,
-    VM_STORE_DISCARD
+    STORE_KEEP = 0,
+    STORE_ATTACH,
+    STORE_DISCARD,
+    VM_STORE = STORE_KEEP,
+    VM_STORE_ATTACH = STORE_ATTACH,
+    VM_STORE_DISCARD = STORE_DISCARD,
+    STORE = STORE_KEEP
 } VmStore;
+
+typedef VmStore Store;
 
 typedef enum ResolveMode {
     RESOLVE_NONE = 0,
@@ -962,6 +976,7 @@ typedef struct PipeDesc {
 // Same description + same rendering compatibility = the same cached pipeline.
 Pipe pipe_create(Gpu *g, const PipeDesc *desc);
 void   pipe_destroy(Gpu *g, Pipe p);
+bool   gpu_pipe_is_graphics(const Gpu *g, Pipe p);
 
 // Compiles one more static variant for (pipe, state, format) ahead of time, so
 // that set_state() during play is a hash lookup and a bind. Call it at load for
@@ -997,30 +1012,6 @@ void frame_pre_rotation_matrix(const Gpu *g, float out_mat4[16]);
 // 13. PASS DESCRIPTION AND ON-CHIP SUBPASS MERGING
 // ============================================================
 
-typedef struct Attach {
-    ImageSub image;
-
-    VmLoad  load;
-    VmStore store;
-
-    float clear[4];
-
-    ImageSub    resolve;
-    ResolveMode resolve_mode;
-
-    // Depth only: tested, never written. See attach_depth_read().
-    bool read_only;
-} Attach;
-
-typedef struct ImageUse {
-    ImageSub   image;
-    Access     access;
-    ImageType  type;
-    StageFlags stages;    // stages actually using this image
-} ImageUse;
-
-// Access kind is separate from shader stage: index, vertex, uniform and
-// storage reads have different Vulkan access masks.
 typedef enum BufferAccessKind {
     BUFFER_ACCESS_SHADER,   // conservative uniform + storage read for old helpers
     BUFFER_ACCESS_UNIFORM,
@@ -1030,15 +1021,6 @@ typedef enum BufferAccessKind {
     BUFFER_ACCESS_INDIRECT
 } BufferAccessKind;
 
-typedef struct BufferUse {
-    Range      range;
-    Access     access;
-    StageFlags stages;
-    BufferAccessKind kind;
-} BufferUse;
-
-// Subpass merging may keep intermediate attachments on tile; the driver
-// decides whether to merge, and memory traffic is device/workload dependent.
 typedef struct SubpassDesc {
     Pipe      pipe;
     DrawState state;
@@ -1053,191 +1035,9 @@ typedef struct SubpassDesc {
 // Where state comes from, in order: PassDesc.state applies when the pass
 // begins, SubpassDesc.state applies at next_subpass(), and set_state()
 // changes it mid-subpass.
-typedef struct PassDesc {
-    const char *name;
-
-    PassKind  kind;
-    Pipe      pipe;
-    DrawState state;
-
-    uint32_t width, height;
-    // Same nonzero mask as the pipeline. Attachment ImageSub ranges must
-    // cover through the highest active view; bit n addresses layer+n.
-    uint16_t view_mask;
-
-    Attach colors[MAX_COLOR_ATTACHMENTS];
-    uint32_t color_count;
-
-    Attach depth;
-    bool     has_depth;
-
-    // Optional on-chip subpasses. subpass_count == 0 means a single subpass.
-    SubpassDesc subpasses[MAX_SUBPASSES];
-    uint32_t      subpass_count;
-
-    // Intended cross-pass resource uses beyond attachments. An implementation
-    // must validate or conservatively synchronize incomplete declarations.
-    ImageUse  images[MAX_IMAGE_USES];
-    uint32_t    image_count;
-
-    BufferUse buffers[MAX_BUFFER_USES];
-    uint32_t    buffer_count;
-} PassDesc;
-
 // ============================================================
-// 14. PASS HELPERS
+// 13. PASS EXECUTION (EXPLICIT HAL & MANUAL BARRIERS)
 // ============================================================
-
-static inline Attach attach_clear(Image img, float r, float g, float b, float a) {
-    return (Attach){ .image = SUB(img), .load = VM_CLEAR, .store = VM_STORE,
-                       .clear = { r, g, b, a } };
-}
-
-// Describes a transient MSAA attachment and resolve; on-tile execution is
-// an optimization opportunity, not a guarantee.
-static inline Attach attach_msaa_transient(Image msaa, Image resolve_img,
-                                                float r, float g, float b, float a) {
-    return (Attach){ .image = SUB(msaa), .load = VM_CLEAR, .store = VM_STORE_DISCARD,
-                       .clear = { r, g, b, a },
-                       .resolve = SUB(resolve_img), .resolve_mode = RESOLVE_AVERAGE };
-}
-
-// Transient attachment intended for subpass G-buffer use; merging may vary.
-static inline Attach attach_transient(Image transient_img,
-                                           float r, float g, float b, float a) {
-    return (Attach){ .image = SUB(transient_img), .load = VM_CLEAR,
-                       .store = VM_STORE_DISCARD, .clear = { r, g, b, a } };
-}
-
-static inline Attach attach_write(Image img) {
-    return (Attach){ .image = SUB(img), .load = VM_DONT_CARE, .store = VM_STORE };
-}
-
-// Loads what is already there and leaves it ready to be attached again. Using
-// VM_STORE here would push the image to SHADER_READ_ONLY and make the next pass
-// transition it straight back.
-static inline Attach attach_keep(Image img) {
-    return (Attach){ .image = SUB(img), .load = VM_LOAD, .store = VM_STORE_ATTACH };
-}
-
-// Clears depth and KEEPS it, because a depth image that a later pass samples
-// (a shadow map) has to survive the pass. When nothing reads it afterwards, use
-// attach_transient_depth to express that its contents are disposable.
-static inline Attach attach_clear_depth(Image img, float depth) {
-    return attach_clear(img, depth, 0, 0, 0);
-}
-
-static inline Attach attach_transient_depth(Image transient_depth, float depth) {
-    return (Attach){ .image = SUB(transient_depth), .load = VM_CLEAR,
-                       .store = VM_STORE_DISCARD, .clear = { depth, 0, 0, 0 } };
-}
-
-// Intended read-only depth attachment. Sampling simultaneously also requires
-// compatible layouts and valid Vulkan synchronization; backend work is TBD.
-static inline Attach attach_depth_read(Image img) {
-    return (Attach){ .image = SUB(img), .load = VM_LOAD, .store = VM_STORE,
-                       .read_only = true };
-}
-
-static inline Attach attach_sub(ImageSub sub, VmLoad load, VmStore store) {
-    return (Attach){ .image = sub, .load = load, .store = store };
-}
-
-// The default includes both FRAGMENT and COMPUTE, matching the pasted API.
-// For an exact fragment-only declaration use use_image(..., STAGE_FRAGMENT).
-// The implementation intersects the mask with the active pass kind.
-static inline ImageUse use_sampled(Image img) {
-    return (ImageUse){ .image = SUB(img), .access = ACC_READ,
-                         .type = IMAGE_SAMPLED,
-                         .stages = STAGE_FRAGMENT | STAGE_COMPUTE };
-}
-
-// The exception: a texture read in the vertex shader (terrain displacement,
-// heightmap lookup). Spelling it out is what keeps the default above tight.
-static inline ImageUse use_sampled_vert(Image img) {
-    return (ImageUse){ .image = SUB(img), .access = ACC_READ,
-                         .type = IMAGE_SAMPLED, .stages = STAGE_VERTEX };
-}
-
-// Declare a color input also named by the subpass topology. Subpass dependencies
-// use VK_DEPENDENCY_BY_REGION_BIT; merging is not guaranteed.
-static inline ImageUse use_input_attach(Image attach_img) {
-    return (ImageUse){ .image = SUB(attach_img), .access = ACC_READ,
-                         .type = IMAGE_INPUT_ATTACH, .stages = STAGE_FRAGMENT };
-}
-
-static inline ImageUse use_storage(Image img) {
-    return (ImageUse){ .image = SUB(img), .access = ACC_WRITE,
-                         .type = IMAGE_STORAGE, .stages = STAGE_COMPUTE };
-}
-
-static inline ImageUse use_storage_rw(Image img) {
-    return (ImageUse){ .image = SUB(img), .access = ACC_RW,
-                         .type = IMAGE_STORAGE, .stages = STAGE_COMPUTE };
-}
-
-static inline ImageUse use_image(ImageSub sub, Access access,
-                                      ImageType type, StageFlags stages) {
-    return (ImageUse){ .image = sub, .access = access, .type = type, .stages = stages };
-}
-
-// The generic shader read is conservative (uniform + storage). Use the
-// explicit uniform/storage helpers to supply the narrowest access type.
-static inline BufferUse use_read_stages(Range range, StageFlags stages) {
-    return (BufferUse){ .range = range, .access = ACC_READ, .stages = stages,
-                        .kind = BUFFER_ACCESS_SHADER };
-}
-static inline BufferUse use_uniform_read(Range range, StageFlags stages) {
-    return (BufferUse){ .range = range, .access = ACC_READ, .stages = stages,
-                        .kind = BUFFER_ACCESS_UNIFORM };
-}
-static inline BufferUse use_storage_buffer(Range range, Access access, StageFlags stages) {
-    return (BufferUse){ .range = range, .access = access, .stages = stages,
-                        .kind = BUFFER_ACCESS_STORAGE };
-}
-static inline BufferUse use_frag_read(Range range) {
-    return use_read_stages(range, STAGE_FRAGMENT);
-}
-static inline BufferUse use_vert_read(Range range) {
-    return use_read_stages(range, STAGE_VERTEX);
-}
-static inline BufferUse use_vertex_input(Range range) {
-    return (BufferUse){ .range = range, .access = ACC_READ, .stages = STAGE_VERTEX_INPUT,
-                        .kind = BUFFER_ACCESS_VERTEX };
-}
-static inline BufferUse use_index_read(Range range) {
-    return (BufferUse){ .range = range, .access = ACC_READ, .stages = STAGE_VERTEX_INPUT,
-                        .kind = BUFFER_ACCESS_INDEX };
-}
-// Compute and graphics indirect argument read. In a compute pass this may
-// overlap a storage declaration when a dispatch generates its own arguments.
-static inline BufferUse use_indirect_read(Range range) {
-    return (BufferUse){ .range = range, .access = ACC_READ, .stages = STAGE_INDIRECT,
-                        .kind = BUFFER_ACCESS_INDIRECT };
-}
-static inline BufferUse use_read(Range range) {
-    return use_read_stages(range, STAGE_FRAGMENT | STAGE_COMPUTE);
-}
-static inline BufferUse use_write(Range range) {
-    return use_storage_buffer(range, ACC_WRITE, STAGE_COMPUTE);
-}
-static inline BufferUse use_rw(Range range) {
-    return use_storage_buffer(range, ACC_RW, STAGE_COMPUTE);
-}
-
-// ============================================================
-// 15. PASS EXECUTION
-// ============================================================
-
-// pass description -> barriers -> render pass -> static pipeline bind
-Pass *begin_pass(Gpu *g, const PassDesc *desc);
-
-
-// Intended to advance to the next subpass and bind its pipeline. Whether
-// attachments remain on tile is implementation-dependent.
-void next_subpass(Pass *p);
-
-void end_pass(Pass *p);
 
 // Explicit command-buffer & manual-barrier HAL (zero implicit barriers).
 typedef struct GpuCmd GpuCmd;
@@ -1255,6 +1055,7 @@ typedef struct GpuRenderPassAttach {
 } GpuRenderPassAttach;
 
 typedef struct GpuRenderPassDesc {
+    const char         *name;
     uint32_t            width, height;
     GpuRenderPassAttach colors[MAX_COLOR_ATTACHMENTS];
     uint32_t            color_count;
@@ -1265,16 +1066,308 @@ typedef struct GpuRenderPassDesc {
     uint32_t            view_mask;
 } GpuRenderPassDesc;
 
+static inline VkPipelineStageFlags2 stage_to_vk2(StageFlags s) {
+    VkPipelineStageFlags2 out = 0;
+    if (s & STAGE_INDIRECT)     out |= VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+    if (s & STAGE_VERTEX_INPUT) out |= VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT | VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT;
+    if (s & STAGE_VERTEX)       out |= VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
+    if (s & STAGE_FRAGMENT)     out |= VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+    if (s & STAGE_COMPUTE)      out |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    if (s & STAGE_TRANSFER)     out |= VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+    if (s & STAGE_TASK)         out |= VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT;
+    if (s & STAGE_MESH)         out |= VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT;
+    if (s & STAGE_COLOR_OUT)    out |= VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+    if (s & STAGE_EARLY_Z)      out |= VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT;
+    if (s & STAGE_LATE_Z)       out |= VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+    return out ? out : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+}
+
+// Compact explicit barrier descriptors (1-to-1 with Vulkan Sync2, lowered cleanly on Vulkan 1.1)
+typedef struct GpuImgBarrier {
+    Image                 image;
+    VkImageLayout         old_layout, new_layout;
+    VkPipelineStageFlags2 src_stage, dst_stage;
+    VkAccessFlags2        src_access, dst_access;
+    uint32_t              mip, mip_count, layer, layer_count;
+    bool                  by_region;
+} GpuImgBarrier;
+
+typedef struct GpuBufBarrier {
+    Buffer                buffer;
+    VkPipelineStageFlags2 src_stage, dst_stage;
+    VkAccessFlags2        src_access, dst_access;
+    uint64_t              offset, size;
+} GpuBufBarrier;
+
+static inline GpuImgBarrier gpu_img_barrier(
+    Image img, VkImageLayout old_l, VkImageLayout new_l,
+    VkPipelineStageFlags2 src_s, VkAccessFlags2 src_a,
+    VkPipelineStageFlags2 dst_s, VkAccessFlags2 dst_a
+) {
+    return (GpuImgBarrier) {
+        .image = img, .old_layout = old_l, .new_layout = new_l,
+        .src_stage = src_s, .dst_stage = dst_s, .src_access = src_a, .dst_access = dst_a
+    };
+}
+
+static inline GpuImgBarrier gpu_img_barrier_mip(
+    Image img, uint32_t mip, uint32_t mip_count, VkImageLayout old_l, VkImageLayout new_l,
+    VkPipelineStageFlags2 src_s, VkAccessFlags2 src_a,
+    VkPipelineStageFlags2 dst_s, VkAccessFlags2 dst_a
+) {
+    return (GpuImgBarrier) {
+        .image = img, .old_layout = old_l, .new_layout = new_l,
+        .src_stage = src_s, .dst_stage = dst_s, .src_access = src_a, .dst_access = dst_a,
+        .mip = mip, .mip_count = mip_count
+    };
+}
+
+static inline GpuImgBarrier gpu_img_barrier_region(
+    Image img, VkImageLayout old_l, VkImageLayout new_l,
+    VkPipelineStageFlags2 src_s, VkAccessFlags2 src_a,
+    VkPipelineStageFlags2 dst_s, VkAccessFlags2 dst_a
+) {
+    return (GpuImgBarrier) {
+        .image = img, .old_layout = old_l, .new_layout = new_l,
+        .src_stage = src_s, .dst_stage = dst_s, .src_access = src_a, .dst_access = dst_a,
+        .by_region = true
+    };
+}
+
+static inline GpuBufBarrier gpu_buf_barrier(
+    Buffer buf, VkPipelineStageFlags2 src_s, VkAccessFlags2 src_a,
+    VkPipelineStageFlags2 dst_s, VkAccessFlags2 dst_a
+) {
+    return (GpuBufBarrier) {
+        .buffer = buf, .src_stage = src_s, .dst_stage = dst_s,
+        .src_access = src_a, .dst_access = dst_a
+    };
+}
+
+// 1-line Sync2 barrier presets
+static inline GpuImgBarrier gpu_bar_color_to_sampled(Image img, StageFlags dst_stages) {
+    return gpu_img_barrier(img,
+        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+        stage_to_vk2(dst_stages), VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+}
+
+static inline GpuImgBarrier gpu_bar_color_to_sampled_region(Image img) {
+    return gpu_img_barrier_region(img,
+        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+}
+
+static inline GpuImgBarrier gpu_bar_depth_to_sampled(Image img, StageFlags dst_stages) {
+    return gpu_img_barrier(img,
+        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+        stage_to_vk2(dst_stages), VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+}
+
+static inline GpuImgBarrier gpu_bar_to_storage_write(Image img, StageFlags dst_stages) {
+    return gpu_img_barrier(img,
+        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+        VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+        stage_to_vk2(dst_stages), VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+}
+
+static inline GpuImgBarrier gpu_bar_storage_to_sampled(Image img, StageFlags src_stages, StageFlags dst_stages) {
+    return gpu_img_barrier(img,
+        VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        stage_to_vk2(src_stages), VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        stage_to_vk2(dst_stages), VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+}
+
+static inline GpuImgBarrier gpu_bar_storage_to_sampled_region(Image img, StageFlags src_stages, StageFlags dst_stages) {
+    return gpu_img_barrier_region(img,
+        VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        stage_to_vk2(src_stages), VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        stage_to_vk2(dst_stages), VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+}
+
+static inline GpuImgBarrier gpu_bar_undefined_to_color(Image img) {
+    return gpu_img_barrier(img,
+        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+}
+
+static inline GpuImgBarrier gpu_bar_undefined_to_depth(Image img) {
+    return gpu_img_barrier(img,
+        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+        VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+}
+
+static inline GpuBufBarrier gpu_bar_compute_to_vertex(Buffer buf) {
+    return gpu_buf_barrier(buf,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+        VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT);
+}
+
+static inline GpuBufBarrier gpu_bar_compute_to_indirect(Buffer buf) {
+    return gpu_buf_barrier(buf,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
+}
+
+// Mobile TBDR attachment helpers
+static inline GpuRenderPassAttach gpu_attach_clear(Image img, float r, float g, float b, float a) {
+    return (GpuRenderPassAttach){
+        .image = SUB(img), .load = LOAD_CLEAR, .store = STORE_KEEP,
+        .initial_layout = VK_IMAGE_LAYOUT_UNDEFINED,
+        .final_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        .clear = { r, g, b, a }
+    };
+}
+
+static inline GpuRenderPassAttach gpu_attach_write(Image img) {
+    return (GpuRenderPassAttach){
+        .image = SUB(img), .load = LOAD_DISCARD, .store = STORE_KEEP,
+        .initial_layout = VK_IMAGE_LAYOUT_UNDEFINED,
+        .final_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+    };
+}
+
+static inline GpuRenderPassAttach gpu_attach_load(Image img) {
+    return (GpuRenderPassAttach){
+        .image = SUB(img), .load = LOAD_KEEP, .store = STORE_KEEP,
+        .initial_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        .final_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+    };
+}
+
+static inline GpuRenderPassAttach gpu_attach_present(Image img) {
+    return (GpuRenderPassAttach){
+        .image = SUB(img), .load = LOAD_DISCARD, .store = STORE_KEEP,
+        .initial_layout = VK_IMAGE_LAYOUT_UNDEFINED,
+        .final_layout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
+    };
+}
+
+static inline GpuRenderPassAttach gpu_attach_transient(Image img, float r, float g, float b, float a) {
+    return (GpuRenderPassAttach){
+        .image = SUB(img), .load = LOAD_CLEAR, .store = STORE_DISCARD,
+        .initial_layout = VK_IMAGE_LAYOUT_UNDEFINED,
+        .final_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        .clear = { r, g, b, a }
+    };
+}
+
+static inline GpuRenderPassAttach gpu_attach_msaa_resolve(Image msaa, Image resolve, float r, float g, float b, float a) {
+    return (GpuRenderPassAttach){
+        .image = SUB(msaa), .resolve = SUB(resolve), .resolve_mode = RESOLVE_AVERAGE,
+        .load = LOAD_CLEAR, .store = STORE_DISCARD,
+        .initial_layout = VK_IMAGE_LAYOUT_UNDEFINED,
+        .final_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        .clear = { r, g, b, a }
+    };
+}
+
+static inline GpuRenderPassAttach gpu_attach_depth_clear(Image img, float depth) {
+    return (GpuRenderPassAttach){
+        .image = SUB(img), .load = LOAD_CLEAR, .store = STORE_KEEP,
+        .initial_layout = VK_IMAGE_LAYOUT_UNDEFINED,
+        .final_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+        .clear = { depth, 0, 0, 0 }
+    };
+}
+
+static inline GpuRenderPassAttach gpu_attach_depth_transient(Image img, float depth) {
+    return (GpuRenderPassAttach){
+        .image = SUB(img), .load = LOAD_CLEAR, .store = STORE_DISCARD,
+        .initial_layout = VK_IMAGE_LAYOUT_UNDEFINED,
+        .final_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+        .clear = { depth, 0, 0, 0 }
+    };
+}
+
+static inline GpuRenderPassAttach gpu_attach_depth_read(Image img) {
+    return (GpuRenderPassAttach){
+        .image = SUB(img), .load = LOAD_KEEP, .store = STORE_KEEP,
+        .initial_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+        .final_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+        .read_only = true
+    };
+}
+
+typedef struct GpuGraphicsPass {
+    const char         *name;
+    Pipe                pipe;
+    DrawState           state;
+    uint32_t            width, height;
+    GpuRenderPassAttach colors[MAX_COLOR_ATTACHMENTS];
+    uint32_t            color_count;
+    GpuRenderPassAttach depth;
+    bool                has_depth;
+    SubpassDesc         subpasses[MAX_SUBPASSES];
+    uint32_t            subpass_count;
+    GpuImgBarrier       img_barriers[MAX_IMAGE_USES];
+    uint32_t            img_barrier_count;
+    GpuBufBarrier       buf_barriers[MAX_BUFFER_USES];
+    uint32_t            buf_barrier_count;
+    uint32_t            view_mask;
+} GpuGraphicsPass;
+
+typedef struct GpuComputePass {
+    const char   *name;
+    Pipe          pipe;
+    GpuImgBarrier img_barriers[MAX_IMAGE_USES];
+    uint32_t      img_barrier_count;
+    GpuBufBarrier buf_barriers[MAX_BUFFER_USES];
+    uint32_t      buf_barrier_count;
+} GpuComputePass;
+
+typedef struct GpuEvent { uint32_t index, gen; } GpuEvent;
+
 GpuCmd  *gpu_cmd_begin(Gpu *g);
 void     gpu_cmd_barrier(GpuCmd *cmd, const VkDependencyInfo *dep);
+Pass    *gpu_pass_graphics(GpuCmd *cmd, const GpuGraphicsPass *desc);
+Pass    *gpu_pass_compute(GpuCmd *cmd, const GpuComputePass *desc);
+void     pass_end(Pass *p);
+static inline void gpu_pass_end(GpuCmd *cmd, Pass *p) { (void)cmd; pass_end(p); }
 Pass    *gpu_cmd_begin_graphics(GpuCmd *cmd, const GpuRenderPassDesc *desc);
-void     gpu_cmd_end_graphics(GpuCmd *cmd, Pass *p);
+void     next_subpass(Pass *p);
+static inline void gpu_cmd_end_graphics(GpuCmd *cmd, Pass *p) { (void)cmd; pass_end(p); }
 Pass    *gpu_cmd_begin_compute(GpuCmd *cmd, Pipe pipe);
-void     gpu_cmd_end_compute(GpuCmd *cmd, Pass *p);
+static inline void gpu_cmd_end_compute(GpuCmd *cmd, Pass *p) { (void)cmd; pass_end(p); }
 bool     gpu_cmd_end_and_submit(Gpu *g, GpuCmd *cmd);
+
+// Split barriers (VkEvent) for overlapping unrelated work on mobile GPUs
+GpuEvent gpu_event_create(Gpu *g);
+void     gpu_event_destroy(Gpu *g, GpuEvent ev);
+void     gpu_cmd_signal_event(GpuCmd *cmd, GpuEvent ev,
+                              const GpuImgBarrier *imgs, uint32_t img_count,
+                              const GpuBufBarrier *bufs, uint32_t buf_count);
+void     gpu_cmd_wait_event(GpuCmd *cmd, GpuEvent ev,
+                            const GpuImgBarrier *imgs, uint32_t img_count,
+                            const GpuBufBarrier *bufs, uint32_t buf_count);
+
+// Aliased transient heap + reserved image slot HAL (no bindless needed)
+typedef struct GpuHeapInfo {
+    uint64_t size;
+    uint64_t alignment;
+    uint32_t memory_type_bits;
+} GpuHeapInfo;
+typedef struct GpuAliasHeap GpuAliasHeap;
+GpuHeapInfo   gpu_image_mem_reqs(Gpu *g, const ImageDesc *desc);
+GpuAliasHeap *gpu_alias_heap_create(Gpu *g, uint64_t size, uint32_t memory_type_bits, bool prefer_lazy);
+void          gpu_alias_heap_destroy(Gpu *g, GpuAliasHeap *heap);
+Image         gpu_reserve_image_slot(Gpu *g, const ImageDesc *desc);
+bool          gpu_bind_aliased_image(Gpu *g, Image slot, const ImageDesc *desc, GpuAliasHeap *heap, uint64_t offset);
+void          gpu_release_reserved_image_slot(Gpu *g, Image slot);
+Image         gpu_image_create_aliased(Gpu *g, const ImageDesc *desc, GpuAliasHeap *heap, uint64_t offset);
+
 VkImage  gpu_raw_image(const Gpu *g, Image img);
 VkBuffer gpu_raw_buffer(const Gpu *g, Buffer b);
 uint32_t gpu_image_mips(const Gpu *g, Image img);
+void     gpu_image_sync_state(const Gpu *g, Image img, uint32_t mip, VkImageLayout *layout,
+                              VkPipelineStageFlags2 *stages, VkAccessFlags2 *access, bool *written);
 void     gpu_mark_image_layout(Gpu *g, Image img, VkImageLayout layout,
                                VkPipelineStageFlags2 stages, VkAccessFlags2 access);
 
@@ -1300,6 +1393,10 @@ void bind_storage_buffer(Pass *p, Range storage_range);
 void bind_sampled_image(Pass *p, ImageSub image);
 void bind_sampler(Pass *p, Sampler sampler);
 void bind_storage_image(Pass *p, ImageSub image);
+void bind_tile_input(Pass *p, uint32_t input_slot, ImageSub image);
+static inline void bind_input_attachment(Pass *p, uint32_t input_slot, ImageSub image) {
+    bind_tile_input(p, input_slot, image);
+}
 void bind_bindless_resources(Pass *p);
 
 // Viewport and scissor are the only dynamic states in this API. A graphics pass
@@ -1499,7 +1596,59 @@ typedef struct FrameStats {
 void profile_begin(Gpu *g, const char *name);
 void profile_end(Gpu *g);
 
+// Push constants match exact struct size <= MAX_PUSH_CONSTANTS (128B on mobile)
+#define PUSH(name, BODY)                                            \
+    typedef struct ALIGNAS(16) name { BODY } name;                  \
+    _Static_assert(sizeof(name) <= MAX_PUSH_CONSTANTS,              \
+                   #name " exceeds mobile push constant limit");    \
+    _Static_assert((sizeof(name) & 3u) == 0u,                       \
+                   #name " push size must be a multiple of 4 bytes")
+
+// Compact deferred command-stream hook (used by fg_mobile.h without bindless)
+typedef enum GpuPassOp {
+    GPU_OP_BIND_PIPE = 1,
+    GPU_OP_SET_STATE,
+    GPU_OP_SET_VIEWPORT,
+    GPU_OP_SET_SCISSOR,
+    GPU_OP_BIND_VTX,
+    GPU_OP_BIND_IDX,
+    GPU_OP_BIND_UBO,
+    GPU_OP_BIND_SSBO,
+    GPU_OP_BIND_SAMPLED,
+    GPU_OP_BIND_SAMPLER,
+    GPU_OP_BIND_STORAGE_IMG,
+    GPU_OP_BIND_TILE_INPUT,
+    GPU_OP_DRAW,
+    GPU_OP_DRAW_INDEXED,
+    GPU_OP_DRAW_INDIRECT,
+    GPU_OP_DRAW_IDX_INDIRECT,
+    GPU_OP_DRAW_IDX_INDIRECT_COUNT,
+    GPU_OP_DISPATCH,
+    GPU_OP_DISPATCH_INDIRECT
+} GpuPassOp;
+
+typedef struct GpuPassCmd {
+    GpuPassOp op;
+    Pipe      pipe;
+    DrawState state;
+    Sampler   sampler;
+    ImageSub  img_sub;
+    float     vp[4];
+    int32_t   sc[4];
+    Range     ranges[2];
+    uint32_t  u[4];
+    DataSpan  push;
+} GpuPassCmd;
+
+typedef void (*PassDeferFn)(void *user, const GpuPassCmd *cmd);
+typedef void (*PassEndFn)(Pass *p, void *user);
+Pass *pass_open_deferred(Gpu *g, PassKind kind, uint32_t width, uint32_t height,
+                         PassDeferFn emit, PassEndFn on_end, void *user);
+void  pass_close_deferred(Pass *p);
+void  pass_replay_cmd(Pass *dst, const GpuPassCmd *cmd);
+
 FrameStats frame_stats(const Gpu *g);
+static inline FrameStats gpu_stats(const Gpu *g) { return frame_stats(g); }
 // Nonblocking snapshot of the newest completed async profile. Results become
 // available when a frame slot is retired (reuse or gpu_wait_idle); false means
 // none has completed. The copy remains valid across later frames. Intermediate

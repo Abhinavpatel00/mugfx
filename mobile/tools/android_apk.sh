@@ -127,9 +127,10 @@ compile_if_stale() {
 # 1. Cache reusable Android arm64-v8a runtime objects in build/android/arm64-v8a/
 compile_if_stale "$GLUE/android_native_app_glue.c" "$OBJ_ABI/android_native_app_glue.o"
 compile_if_stale "$MOBILE_DIR/fg_mobile.c" "$OBJ_ABI/fg_mobile.o" "${WARN_CFLAGS[@]}"
+compile_if_stale "$MOBILE_DIR/optional/fallback_screen.c" "$OBJ_ABI/fallback_screen.o" "${WARN_CFLAGS[@]}"
 compile_if_stale "$MOBILE_DIR/optional/android_app.c" "$OBJ_ABI/android_app.o" "${WARN_CFLAGS[@]}"
 
-CORE_OBJS=("$OBJ_ABI/android_native_app_glue.o" "$OBJ_ABI/fg_mobile.o" "$OBJ_ABI/android_app.o")
+CORE_OBJS=("$OBJ_ABI/android_native_app_glue.o" "$OBJ_ABI/fg_mobile.o" "$OBJ_ABI/android_app.o" "$OBJ_ABI/fallback_screen.o")
 if [[ $USE_REFLECT -eq 1 ]]; then
     compile_if_stale "$MOBILE_DIR/vk_mobile.c" "$OBJ_ABI/vk_mobile_reflect.o" \
         "${WARN_CFLAGS[@]}" -DVK_MOBILE_WITH_SPIRV_REFLECT

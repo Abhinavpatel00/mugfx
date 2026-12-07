@@ -57,8 +57,14 @@ $(BUILD_DIR)/spirv_reflect.o: external/spirv-reflect/spirv_reflect.c external/sp
 libvk_mobile_reflect.a: $(BUILD_DIR)/vk_mobile_reflect.o $(BUILD_DIR)/pass_cache.o $(BUILD_DIR)/spirv_reflect.o
 	$(AR) rcs $@ $^
 
-syntax: vk_mobile.c fg_mobile.c pass_cache.c
-	$(CC) $(CFLAGS) $(INC) -fsyntax-only vk_mobile.c fg_mobile.c pass_cache.c
+syntax: vk_mobile.c fg_mobile.c pass_cache.c optional/fallback_screen.c
+	$(CC) $(CFLAGS) $(INC) -fsyntax-only vk_mobile.c fg_mobile.c pass_cache.c optional/fallback_screen.c
+
+# Fallback screen layout/hit-test test: no Vulkan, no device.
+fallback-screen-test: tests/fallback_screen_unit.c optional/fallback_screen.c optional/fallback_screen.h
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Ioptional tests/fallback_screen_unit.c optional/fallback_screen.c -o $(BUILD_DIR)/fallback_screen_unit
+	./$(BUILD_DIR)/fallback_screen_unit
 
 pc_test: pass_cache.c vk_mobile.h
 	$(CC) $(CFLAGS) $(INC) -DMU_PASS_CACHE_TEST pass_cache.c -o $@
@@ -66,7 +72,7 @@ pc_test: pass_cache.c vk_mobile.h
 smoke: vk_mobile.c vk_mobile.h draw_count_expand_spv.inc android_ycbcr_spv.inc
 	$(CC) $(CFLAGS) $(INC) -DVK_MOBILE_TEST vk_mobile.c -o $@ $(LDLIBS)
 
-test: pc_test
+test: pc_test fallback-screen-test
 	./pc_test
 
 # Optional offline shader ABI checks; requires SPIRV-Tools, SPIRV-Cross and glslangValidator.
@@ -117,14 +123,19 @@ $(ANDROID_ABI_DIR)/fg_mobile.o: fg_mobile.c fg_mobile.h vk_mobile.h
 	@mkdir -p $(dir $@)
 	$(ANDROID_CC) $(ANDROID_CFLAGS) -Wall -Wextra -Werror -c $< -o $@
 
-$(ANDROID_ABI_DIR)/android_app.o: optional/android_app.c optional/android_app.h fg_mobile.h vk_mobile.h
+$(ANDROID_ABI_DIR)/android_app.o: optional/android_app.c optional/android_app.h optional/fallback_screen.h fg_mobile.h vk_mobile.h
 	@mkdir -p $(dir $@)
 	$(ANDROID_CC) $(ANDROID_CFLAGS) -Wall -Wextra -Werror -c $< -o $@
 
-$(ANDROID_ABI_DIR)/libvk_mobile_android.a: $(ANDROID_ABI_DIR)/vk_mobile.o $(ANDROID_ABI_DIR)/fg_mobile.o $(ANDROID_ABI_DIR)/android_app.o $(ANDROID_ABI_DIR)/android_native_app_glue.o
+$(ANDROID_ABI_DIR)/fallback_screen.o: optional/fallback_screen.c optional/fallback_screen.h
+	@mkdir -p $(dir $@)
+	$(ANDROID_CC) $(ANDROID_CFLAGS) -Wall -Wextra -Werror -c $< -o $@
+
+$(ANDROID_ABI_DIR)/libvk_mobile_android.a: $(ANDROID_ABI_DIR)/vk_mobile.o $(ANDROID_ABI_DIR)/fg_mobile.o $(ANDROID_ABI_DIR)/android_app.o $(ANDROID_ABI_DIR)/fallback_screen.o $(ANDROID_ABI_DIR)/android_native_app_glue.o
 	$(ANDROID_AR) rcs $@ $^
 
 clean:
 	rm -rf $(BUILD_DIR) *.o libvk_mobile.a libvk_mobile_reflect.a pc_test smoke
 
-.PHONY: all reflect syntax test shader-check-test runtime-reflect-test pipeline-cache-file-test async-upload-test memory-stats-test descriptor-bench android-lib clean
+# fallback-screen-test is part of `make test` below.
+.PHONY: all reflect syntax fallback-screen-test test shader-check-test runtime-reflect-test pipeline-cache-file-test async-upload-test memory-stats-test descriptor-bench android-lib clean

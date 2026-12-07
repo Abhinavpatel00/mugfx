@@ -2,6 +2,8 @@
 
 #ifdef __ANDROID__
 
+#include "fallback_screen.h"
+
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -9,23 +11,33 @@
 
 #define TAG "mugfx_android"
 
-static void android_init_window(AndroidApp *app) {
+// Build the Gpu, surface and frame graph for the current window. On failure the
+// recorded title/detail describe what to tell the player; nothing is asserted
+// here because a phone can genuinely be missing Vulkan or a drawable window.
+static bool android_try_init(AndroidApp *app) {
     ANativeWindow *win = app->native ? app->native->window : NULL;
-    if (!win) return;
+    snprintf(app->fail_title, sizeof app->fail_title, "%s", "NO DRAWING SURFACE");
+    snprintf(app->fail_detail, sizeof app->fail_detail, "%s",
+             "Android has not given the app a window to draw into yet. Bring the app to the front and retry.");
+    if (!win) return false;
+
     uint32_t w = (uint32_t)ANativeWindow_getWidth(win);
     uint32_t h = (uint32_t)ANativeWindow_getHeight(win);
-    if (!w || !h) return;
+    if (!w || !h) return false;
 
-    app->width  = w;
-    app->height = h;
-    bool first = (app->gpu == NULL);
-    if (first) {
+    if (!app->gpu) {
         GpuDesc d = app->gpu_desc;
         if (!d.name) d.name = "mugfx_android";
         d.width  = w;
         d.height = h;
         app->gpu = gpu_create(&d);
-        if (!app->gpu) { LOGE(TAG, "gpu_create failed"); return; }
+        if (!app->gpu) {
+            snprintf(app->fail_title, sizeof app->fail_title, "%s", "VULKAN UNAVAILABLE");
+            snprintf(app->fail_detail, sizeof app->fail_detail,
+                     "This device did not provide a usable Vulkan device for %s. Update Android or the GPU driver, then retry.",
+                     d.name);
+            return false;
+        }
     }
 
     VkAndroidSurfaceCreateInfoKHR sci = {
@@ -33,26 +45,133 @@ static void android_init_window(AndroidApp *app) {
         .window = win
     };
     if (vkCreateAndroidSurfaceKHR(gpu_raw_instance(app->gpu), &sci, NULL, &app->surface) != VK_SUCCESS) {
-        LOGE(TAG, "vkCreateAndroidSurfaceKHR failed");
-        return;
+        app->surface = VK_NULL_HANDLE;
+        snprintf(app->fail_title, sizeof app->fail_title, "%s", "SURFACE UNAVAILABLE");
+        snprintf(app->fail_detail, sizeof app->fail_detail, "%s",
+                 "The app could not attach a Vulkan surface to the Android window. Rotate the device or reopen the app, then retry.");
+        return false;
     }
 
-    bool ok = first
-        ? gpu_set_surface(app->gpu, app->surface)
-        : gpu_resume(app->gpu, app->surface, w, h);
+    bool ok = app->gpu_has_surface
+        ? gpu_resume(app->gpu, app->surface, w, h)
+        : gpu_set_surface(app->gpu, app->surface);
     if (!ok) {
-        LOGE(TAG, "surface attach/resume failed: %s", gpu_error(app->gpu));
+        snprintf(app->fail_title, sizeof app->fail_title, "%s", "GRAPHICS SETUP FAILED");
+        snprintf(app->fail_detail, sizeof app->fail_detail, "%s", gpu_error(app->gpu));
         vkDestroySurfaceKHR(gpu_raw_instance(app->gpu), app->surface, NULL);
         app->surface = VK_NULL_HANDLE;
-        return;
+        return false;
     }
+    app->gpu_has_surface = true;
 
     if (!app->fg) {
         app->fg = fg_create(app->gpu);
-        if (!app->fg) { LOGE(TAG, "fg_create failed"); return; }
+        if (!app->fg) {
+            snprintf(app->fail_title, sizeof app->fail_title, "%s", "RENDERER SETUP FAILED");
+            snprintf(app->fail_detail, sizeof app->fail_detail, "%s",
+                     "The frame graph could not be created for this GPU. Retry, or close and reopen the app.");
+            return false;
+        }
     }
-    app->ready = true;
+
+    app->width  = w;
+    app->height = h;
+    app->ready  = true;
+    return true;
 }
+
+// Release the swapchain so the window can be CPU-locked by the fallback screen.
+// Pipelines survive gpu_suspend, so a successful retry does not rebuild them.
+static void fallback_detach_surface(AndroidApp *app) {
+    if (app->gpu && app->surface) {
+        if (app->ready && app->on_surface_lost) app->on_surface_lost(app);
+        gpu_suspend(app->gpu);
+        vkDestroySurfaceKHR(gpu_raw_instance(app->gpu), app->surface, NULL);
+        app->surface = VK_NULL_HANDLE;
+    }
+    app->ready = false;
+}
+
+// Write one fallback frame straight into the Android window buffer. No Vulkan.
+static bool fallback_present(AndroidApp *app) {
+    ANativeWindow *win = app->native ? app->native->window : NULL;
+    if (!win) return false;
+    int32_t w = ANativeWindow_getWidth(win);
+    int32_t h = ANativeWindow_getHeight(win);
+    if (w <= 0 || h <= 0) return false;
+    if (ANativeWindow_setBuffersGeometry(win, w, h, WINDOW_FORMAT_RGBA_8888) != 0) return false;
+
+    ANativeWindow_Buffer buf;
+    if (ANativeWindow_lock(win, &buf, NULL) != 0) return false;
+    if (buf.bits)
+        fallback_draw((uint32_t *)buf.bits, buf.width, buf.height, buf.stride,
+                      app->fail_title, app->fail_detail);
+    ANativeWindow_unlockAndPost(win);
+    return buf.bits != NULL;
+}
+
+bool app_fallback(AndroidApp *app, const char *title, const char *detail) {
+    assert(app && app->native);
+    char want_title[sizeof app->fail_title];
+    char want_detail[sizeof app->fail_detail];
+    snprintf(want_title, sizeof want_title, "%s",
+             title && *title ? title : *app->fail_title ? app->fail_title : "SOMETHING WENT WRONG");
+    snprintf(want_detail, sizeof want_detail, "%s", detail ? detail : app->fail_detail);
+    memcpy(app->fail_title, want_title, sizeof want_title);
+    memcpy(app->fail_detail, want_detail, sizeof want_detail);
+
+    for (;;) {
+        LOGE(TAG, "fallback screen: %s | %s", app->fail_title, app->fail_detail);
+        app->showing_fallback = true;
+        fallback_detach_surface(app);
+
+        bool retry = false, decided = false;
+        while (!decided && !app->native->destroyRequested) {
+            for (uint32_t i = 0; i < APP_MAX_TOUCHES; ++i) {
+                app->input.touches[i].dx       = 0.0f;
+                app->input.touches[i].dy       = 0.0f;
+                app->input.touches[i].pressed  = false;
+                app->input.touches[i].released = false;
+            }
+            app->input.back_pressed = false;
+
+            int events = 0;
+            struct android_poll_source *src = NULL;
+            ALooper_pollOnce(app->native->window ? 16 : -1, NULL, &events, (void **)&src);
+            if (src) src->process(app->native, src);
+            if (app->native->destroyRequested) break;
+
+            if (app->input.back_pressed) break; // back = exit, like the EXIT button
+
+            if (app->native->window) {
+                fallback_present(app);
+                int32_t w = ANativeWindow_getWidth(app->native->window);
+                int32_t h = ANativeWindow_getHeight(app->native->window);
+                for (uint32_t i = 0; i < APP_MAX_TOUCHES; ++i) {
+                    if (!app->input.touches[i].pressed) continue;
+                    FallbackAction action = fallback_hit(w, h, app->input.touches[i].x, app->input.touches[i].y);
+                    if (action == FALLBACK_NONE) continue;
+                    retry   = action == FALLBACK_RETRY;
+                    decided = true;
+                    break;
+                }
+            }
+        }
+        app->showing_fallback = false;
+
+        if (retry && android_try_init(app)) return true;
+        if (retry) continue; // init failed again: show the new reason
+
+        app->exit_requested = true;
+        if (app->native->activity) ANativeActivity_finish(app->native->activity);
+        return false;
+    }
+}
+
+static void android_init_window(AndroidApp *app) {
+    if (!android_try_init(app)) app_fallback(app, NULL, NULL);
+}
+
 
 static void android_term_window(AndroidApp *app) {
     if (app->ready && app->on_surface_lost)
@@ -69,6 +188,7 @@ static void on_app_cmd(struct android_app *native, int32_t cmd) {
     AndroidApp *app = (AndroidApp *)native->userData;
     switch (cmd) {
     case APP_CMD_INIT_WINDOW:
+        if (app->showing_fallback) break; // the fallback loop re-initializes after Retry
         android_init_window(app);
         break;
     case APP_CMD_TERM_WINDOW:
@@ -201,6 +321,7 @@ bool app_start(AndroidApp *app, struct android_app *native, const char *name) {
 
 bool app_poll(AndroidApp *app) {
     assert(app && app->native);
+    if (app->exit_requested) return false;
     app->native->userData   = app;
     app->input.back_pressed = false;
     for (uint32_t i = 0; i < APP_MAX_TOUCHES; ++i) {
@@ -252,16 +373,40 @@ DataSpan app_asset(struct android_app *native, const char *rel_path) {
     return (DataSpan){ .data = buf, .size = (uint32_t)len };
 }
 
+DataSpan app_asset_required(struct android_app *native, const char *rel_path) {
+    for (;;) {
+        DataSpan asset = app_asset(native, rel_path);
+        if (asset.data) return asset;
+        AndroidApp *app = native ? (AndroidApp *)native->userData : NULL;
+        char what[160];
+        snprintf(what, sizeof what, "%s: file is missing from the app package or unreadable.",
+                 rel_path ? rel_path : "asset");
+        if (!app || !app->native || !app_fallback(app, "ASSET MISSING", what)) return SPAN_NIL;
+    }
+}
+
 void app_asset_free(DataSpan asset) {
     free((void *)asset.data);
 }
 
 ShaderId app_shader(Gpu *g, struct android_app *native, const char *rel_path, StageFlags stage) {
-    DataSpan spv = app_asset(native, rel_path);
-    if (!spv.data) return 0;
-    ShaderId id = shader_load_code(g, spv, stage);
-    free((void *)spv.data);
-    return id;
+    for (;;) {
+        DataSpan spv = app_asset(native, rel_path);
+        if (spv.data) {
+            ShaderId id = shader_load_code(g, spv, stage);
+            free((void *)spv.data);
+            if (id) return id;
+        }
+        // A missing or rejected shader used to leave the game black; the player
+        // now gets the reason and a Retry that reloads it.
+        AndroidApp *app = native ? (AndroidApp *)native->userData : NULL;
+        char what[160];
+        snprintf(what, sizeof what, "%s: %s", rel_path ? rel_path : "shader",
+                 spv.data ? gpu_error(g) : "file is missing from the app package");
+        if (!app || !app->native || !app_fallback(app,
+                spv.data ? "SHADER LOAD FAILED" : "SHADER FILE MISSING", what))
+            return 0;
+    }
 }
 
 bool app_data_path(struct android_app *native, const char *file, char *out, size_t out_cap) {

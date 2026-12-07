@@ -49,6 +49,11 @@ struct AndroidApp {
     uint32_t            width, height;
     uint32_t            frames;
     bool                ready, focused, paused;
+    bool                gpu_has_surface;  // a surface was attached once, so resume from now on
+    bool                showing_fallback; // fallback screen owns the window
+    bool                exit_requested;   // Exit was chosen on the fallback screen
+    char                fail_title[48];
+    char                fail_detail[192];
 
     AppInput            input;
     void               *user;
@@ -66,16 +71,28 @@ bool app_start_desc(AndroidApp *app, struct android_app *native, const GpuDesc *
 bool app_poll(AndroidApp *app);
 
 static inline bool app_begin(AndroidApp *app) {
-    return app->ready && frame_begin(app->gpu);
+    return app->ready && !app->exit_requested && frame_begin(app->gpu);
 }
 static inline void app_end(AndroidApp *app) {
     frame_end(app->gpu);
     ++app->frames;
 }
 
+// Native fallback screen: a plain CPU frame with a message and RETRY/EXIT, used
+// when Vulkan, the surface, a shader or an asset cannot be set up, so nobody is
+// left staring at a black screen. Blocks while the player decides. Returns true
+// when Retry was pressed and Gpu/surface/frame-graph setup then succeeded, false
+// when the player exits (the activity is finished and app_poll() returns false).
+// title/detail may be NULL to reuse the reason already recorded by the last
+// failed setup step. Call it for your own startup failures too.
+bool app_fallback(AndroidApp *app, const char *title, const char *detail);
+
 void app_quit(AndroidApp *app);
 
 DataSpan app_asset(struct android_app *native, const char *rel_path);
+// Same as app_asset, but keeps the fallback screen up with a Retry action while
+// the file cannot be read. Returns SPAN_NIL when the player exits.
+DataSpan app_asset_required(struct android_app *native, const char *rel_path);
 void     app_asset_free(DataSpan asset);
 ShaderId app_shader(Gpu *g, struct android_app *native, const char *rel_path, StageFlags stage);
 bool     app_data_path(struct android_app *native, const char *file, char *out, size_t out_cap);

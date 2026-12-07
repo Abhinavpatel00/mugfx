@@ -132,16 +132,18 @@ typedef struct Readback Readback;
 // Index + generation enables stale-handle detection.
 typedef struct Buffer  { uint32_t index, gen; } Buffer;
 typedef struct Image   { uint32_t index, gen; } Image;
-typedef struct Sampler { uint32_t index, gen; } Sampler;
-typedef struct Pipe    { uint32_t index, gen; } Pipe;
+typedef struct Sampler   { uint32_t index, gen; } Sampler;
+typedef struct Pipe      { uint32_t index, gen; } Pipe;
+typedef struct BindGroup { uint32_t index, gen; } BindGroup;
 typedef struct UploadTicket { uint32_t index, gen; } UploadTicket;
 
 #define HANDLE_NIL(T) ((T){0, 0})
 
-#define BUFFER_NIL  HANDLE_NIL(Buffer)
-#define IMAGE_NIL   HANDLE_NIL(Image)
-#define SAMPLER_NIL HANDLE_NIL(Sampler)
-#define PIPE_NIL    HANDLE_NIL(Pipe)
+#define BUFFER_NIL     HANDLE_NIL(Buffer)
+#define IMAGE_NIL      HANDLE_NIL(Image)
+#define SAMPLER_NIL    HANDLE_NIL(Sampler)
+#define PIPE_NIL       HANDLE_NIL(Pipe)
+#define BIND_GROUP_NIL HANDLE_NIL(BindGroup)
 #define UPLOAD_TICKET_NIL HANDLE_NIL(UploadTicket)
 
 #define HANDLE_VALID(h) ((h).index != 0)
@@ -1395,9 +1397,24 @@ void bind_uniform_buffer(Pass *p, Range uniform_range);
 // only changes the dynamic offset; a different buffer gets a fresh snapshot so
 // earlier commands keep theirs. Writes must be declared as ACC_WRITE/RW.
 void bind_storage_buffer(Pass *p, Range storage_range);
-// Bindful set-0 sampled image (slots 0..7), set-1 sampler (slots 0..3) and
-// set-2 storage image (slots 0..3) bindings work without descriptor indexing.
-// Each slot state is flushed lazily into cached descriptor sets before draws/dispatches.
+// Persistent userland descriptor bind group (sets 0..3). Created once at load
+// or material setup and bound with zero per-frame descriptor writes or hashing.
+typedef struct BindGroupDesc {
+    const char *name;
+    ImageSub    images[BIND_SAMPLED_SLOTS];   // set 0 (slots 0..7)
+    Sampler     samplers[BIND_SAMPLER_SLOTS]; // set 1 (slots 0..3)
+    ImageSub    storage[BIND_STORAGE_SLOTS];  // set 2 (slots 0..3)
+    Range       ssbo;                         // set 3 binding 0 (dynamic-capable)
+    Range       ubo;                          // set 3 binding 1 (dynamic-capable)
+} BindGroupDesc;
+
+BindGroup bind_group_create(Gpu *g, const BindGroupDesc *desc);
+void      bind_group_destroy(Gpu *g, BindGroup bg);
+void      bind_group(Pass *p, BindGroup bg, uint32_t ubo_offset);
+void      bind_group_offsets(Pass *p, BindGroup bg, uint32_t ssbo_offset, uint32_t ubo_offset);
+
+// Legacy per-slot bindful helpers (sets 0..3) kept for dynamic transient RTs;
+// prefer bind_group() + bind_group_create() for static assets and materials.
 void bind_sampled_image(Pass *p, ImageSub image);
 void bind_sampled_image_at(Pass *p, uint32_t slot, ImageSub image);
 void bind_sampler(Pass *p, Sampler sampler);
@@ -1628,21 +1645,9 @@ void profile_end(Gpu *g);
     _Static_assert((sizeof(name) & 3u) == 0u,                       \
                    #name " push size must be a multiple of 4 bytes")
 
-// Compact deferred command-stream hook (used by fg_mobile.h)
+// Bitmask-compressed deferred command stream hook (used by fg_mobile.h)
 typedef enum GpuPassOp {
-    GPU_OP_BIND_PIPE = 1,
-    GPU_OP_SET_STATE,
-    GPU_OP_SET_VIEWPORT,
-    GPU_OP_SET_SCISSOR,
-    GPU_OP_BIND_VTX,
-    GPU_OP_BIND_IDX,
-    GPU_OP_BIND_UBO,
-    GPU_OP_BIND_SSBO,
-    GPU_OP_BIND_SAMPLED,
-    GPU_OP_BIND_SAMPLER,
-    GPU_OP_BIND_STORAGE_IMG,
-    GPU_OP_BIND_TILE_INPUT,
-    GPU_OP_DRAW,
+    GPU_OP_DRAW = 1,
     GPU_OP_DRAW_INDEXED,
     GPU_OP_DRAW_INDIRECT,
     GPU_OP_DRAW_IDX_INDIRECT,
@@ -1651,25 +1656,12 @@ typedef enum GpuPassOp {
     GPU_OP_DISPATCH_INDIRECT
 } GpuPassOp;
 
-typedef struct GpuPassCmd {
-    GpuPassOp op;
-    Pipe      pipe;
-    DrawState state;
-    Sampler   sampler;
-    ImageSub  img_sub;
-    float     vp[4];
-    int32_t   sc[4];
-    Range     ranges[2];
-    uint32_t  u[4];
-    DataSpan  push;
-} GpuPassCmd;
-
-typedef void (*PassDeferFn)(void *user, const GpuPassCmd *cmd);
+typedef void (*PassDeferFn)(void *user, const void *bytes, uint32_t size);
 typedef void (*PassEndFn)(Pass *p, void *user);
 Pass *pass_open_deferred(Gpu *g, PassKind kind, uint32_t width, uint32_t height,
                          PassDeferFn emit, PassEndFn on_end, void *user);
 void  pass_close_deferred(Pass *p);
-void  pass_replay_cmd(Pass *dst, const GpuPassCmd *cmd);
+void  pass_replay_stream(Pass *dst, const void *bytes, uint32_t size);
 
 FrameStats frame_stats(const Gpu *g);
 static inline FrameStats gpu_stats(const Gpu *g) { return frame_stats(g); }

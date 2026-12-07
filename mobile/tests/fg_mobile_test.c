@@ -197,6 +197,59 @@ int main(int argc, char **argv) {
         assert(est.passes_culled == 0 && est.passes_submitted == 1);
     }
 
+    // 4. Persistent BindGroup + dynamic UBO offset + baked Pipe switch (without set_state)
+    {
+        GpuInfo gi = gpu_info(g);
+        uint32_t align = gi.min_uniform_buffer_offset_alignment ? gi.min_uniform_buffer_offset_alignment : 256u;
+        if (align < 64u) align = 64u;
+        Buffer ubo_buf = buffer_create(g, &(BufferDesc){ .size = align * 2u, .usage = BUF_UNIFORM | BUF_DEVICE, .host_visible = true });
+        Image bg_src = image_create(g, &(ImageDesc){ .width = 4, .height = 4, .format = FMT_RGBA8_UNORM, .usage = IMG_ATTACH | IMG_SAMPLED | IMG_XFER_SRC });
+        Image bg_dst = image_create(g, &(ImageDesc){ .width = 4, .height = 4, .format = FMT_RGBA8_UNORM, .usage = IMG_STORAGE | IMG_XFER_SRC });
+        Pipe alpha_pipe = pipe_create(g, &(PipeDesc){
+            .vertex = vs, .fragment = fs, .format = { .color_count = 1, .colors = { FMT_RGBA8_UNORM } },
+            .state = draw_state_alpha(SC_1, CULL_NONE)
+        });
+        assert(HANDLE_VALID(ubo_buf) && HANDLE_VALID(bg_src) && HANDLE_VALID(bg_dst) && HANDLE_VALID(alpha_pipe));
+        BindGroup bg = bind_group_create(g, &(BindGroupDesc){
+            .name     = "test_bg",
+            .images   = { SUB(bg_src) },
+            .samplers = { samp },
+            .storage  = { SUB(bg_dst) },
+            .ubo      = { ubo_buf, 0, 64 },
+        });
+        assert(HANDLE_VALID(bg));
+
+        fg_begin_desc(fg, &(FgDesc){ .name = "bind_group_frame", .sched_mode = FG_SCHED_DECLARED });
+        FgImage fg_src = fg_import_ex(fg, bg_src, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, false);
+        FgImage fg_dst = fg_import_ex(fg, bg_dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, false);
+        FG_PASS(fg, p, .name = "bg_draw", .pipe = gfx_pipe, .colors = { rt_clear(fg_src, 0, 0, 0, 1) }) {
+            draw_n(p, 3);
+            bind_pipe(p, alpha_pipe);
+            draw_n(p, 3);
+        }
+        FG_PASS(fg, p, .name = "bg_comp", .pipe = comp_pipe, .images = { tex(fg_src), img_w(fg_dst) }) {
+            fg_bind_group(p, bg, 0);
+            dispatch_n(p, 4, 4, 1);
+            fg_bind_group(p, bg, align);
+            dispatch_n(p, 4, 4, 1);
+        }
+        FgStats bgs = {0};
+        assert(fg_execute(fg, &bgs));
+        assert(bgs.passes_submitted == 2);
+
+        Readback *rb = readback_image_sync(g, SUB(bg_dst));
+        assert(rb);
+        const uint8_t *px = (const uint8_t *)readback_data(g, rb).data;
+        assert(px && px[0] == 255 && px[1] == 0 && px[2] == 0 && px[3] == 255);
+        readback_destroy(g, rb);
+
+        bind_group_destroy(g, bg);
+        image_destroy(g, bg_src);
+        image_destroy(g, bg_dst);
+        buffer_destroy(g, ubo_buf);
+        pipe_destroy(g, alpha_pipe);
+    }
+
     printf("fg_mobile passed: submitted=%u culled=%u merged=%u heaps=%u rar_skip=%u saved=%lluB->%lluB\n",
            stats.passes_submitted, stats.passes_culled, stats.subpasses_merged,
            stats.alias_heaps, stats.rar_barriers_skipped,

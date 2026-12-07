@@ -149,6 +149,12 @@ static inline FgBuffer fg_buf(Fg *fg, Buffer buf) {
 Image  fg_image(const Fg *fg, FgImage img);
 Buffer fg_buffer(const Fg *fg, FgBuffer buf);
 
+static inline void fg_bind_group(Pass *p, BindGroup bg, uint32_t ubo_offset) {
+    bind_group(p, bg, ubo_offset);
+}
+static inline void fg_bind_group_offsets(Pass *p, BindGroup bg, uint32_t ssbo_offset, uint32_t ubo_offset) {
+    bind_group_offsets(p, bg, ssbo_offset, ubo_offset);
+}
 static inline void fg_bind_tex(const Fg *fg, Pass *p, FgImage img) {
     bind_sampled_image(p, SUB(fg_image(fg, img)));
 }

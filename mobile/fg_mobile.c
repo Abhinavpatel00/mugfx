@@ -58,8 +58,8 @@ typedef struct FgBufferSlot {
 
 typedef struct FgPassNode {
     FgPassDesc desc;
-    uint32_t   cmd_offset;
-    uint32_t   cmd_count;
+    uint32_t   stream_offset;
+    uint32_t   stream_bytes;
     bool       live;
     bool       fused;  /* set by fg_compile: a later subpass of the render pass begun before it */
     uint32_t   wave;   /* set by fg_compile */
@@ -149,10 +149,8 @@ struct Fg {
     uint32_t           buffer_count, buffer_cap;
     FgPassNode        *passes;
     uint32_t           pass_count, pass_cap;
-    GpuPassCmd        *cmds;
-    uint32_t           cmd_count, cmd_cap;
-    uint8_t           *push_bytes;
-    uint32_t           push_used, push_cap;
+    uint8_t           *cmd_bytes;
+    uint32_t           cmd_used, cmd_cap;
     uint32_t           recording_pass;
 
     uint64_t           cached_plan_hash;
@@ -408,20 +406,18 @@ Fg *fg_create(Gpu *g) {
     fg->image_cap  = 64u;
     fg->buffer_cap = 64u;
     fg->pass_cap   = 64u;
-    fg->cmd_cap    = 512u;
-    fg->push_cap   = 16384u;
+    fg->cmd_cap    = 32768u;
     fg->cgroup_cap = 64u;
     fg->final_bar_cap = 64u;
     fg->images     = calloc(fg->image_cap, sizeof *fg->images);
     fg->buffers    = calloc(fg->buffer_cap, sizeof *fg->buffers);
     fg->passes     = calloc(fg->pass_cap, sizeof *fg->passes);
-    fg->cmds       = calloc(fg->cmd_cap, sizeof *fg->cmds);
-    fg->push_bytes = calloc(fg->push_cap, 1u);
+    fg->cmd_bytes  = calloc(fg->cmd_cap, 1u);
     fg->exec_order = calloc(fg->pass_cap, sizeof *fg->exec_order);
     fg->cgroups    = calloc(fg->cgroup_cap, sizeof *fg->cgroups);
     fg->final_bars = calloc(fg->final_bar_cap, sizeof *fg->final_bars);
-    if (!fg->images || !fg->buffers || !fg->passes || !fg->cmds ||
-        !fg->push_bytes || !fg->exec_order || !fg->cgroups || !fg->final_bars) {
+    if (!fg->images || !fg->buffers || !fg->passes || !fg->cmd_bytes ||
+        !fg->exec_order || !fg->cgroups || !fg->final_bars) {
         fg_destroy(fg);
         return NULL;
     }
@@ -437,8 +433,7 @@ void fg_destroy(Fg *fg) {
     free(fg->images);
     free(fg->buffers);
     free(fg->passes);
-    free(fg->cmds);
-    free(fg->push_bytes);
+    free(fg->cmd_bytes);
     free(fg->exec_order);
     free(fg->cgroups);
     free(fg->final_bars);
@@ -457,8 +452,7 @@ void fg_begin_desc(Fg *fg, const FgDesc *desc) {
     fg->transient_count = 0;
     fg->buffer_count    = 0;
     fg->pass_count      = 0;
-    fg->cmd_count       = 0;
-    fg->push_used       = 0;
+    fg->cmd_used        = 0;
     fg->exec_count      = 0;
     fg->cgroup_count    = 0;
     fg->final_bar_count = 0;
@@ -620,37 +614,19 @@ FgBuffer fg_import_buffer(Fg *fg, Buffer buf, VkPipelineStageFlags2 initial_stag
 Image  fg_image(const Fg *fg, FgImage img)   { return (fg && img.index && img.index <= fg->image_count) ? fg->images[img.index - 1u].handle : IMAGE_NIL; }
 Buffer fg_buffer(const Fg *fg, FgBuffer buf) { return (fg && buf.index && buf.index <= fg->buffer_count) ? fg->buffers[buf.index - 1u].handle : BUFFER_NIL; }
 
-static void fg_defer_emit(void *user, const GpuPassCmd *src_cmd) {
+static void fg_defer_emit(void *user, const void *bytes, uint32_t size) {
     Fg *fg = (Fg *)user;
-    if (fg->cmd_count == fg->cmd_cap) {
+    if (fg->cmd_used + size > fg->cmd_cap) {
         uint32_t nc = fg->cmd_cap * 2u;
-        GpuPassCmd *p = realloc(fg->cmds, nc * sizeof *p);
+        while (nc < fg->cmd_used + size) nc *= 2u;
+        uint8_t *p = realloc(fg->cmd_bytes, nc);
         MU_ASSERT(p);
-        fg->cmds = p;
+        fg->cmd_bytes = p;
         fg->cmd_cap = nc;
     }
-    GpuPassCmd c = *src_cmd;
-    if (c.push.size && c.push.data) {
-        uint32_t aligned = (fg->push_used + 15u) & ~15u;
-        if (aligned + (uint32_t)c.push.size > fg->push_cap) {
-            uint32_t nc = fg->push_cap * 2u;
-            while (nc < aligned + (uint32_t)c.push.size) nc *= 2u;
-            uint8_t *p = realloc(fg->push_bytes, nc);
-            MU_ASSERT(p);
-            ptrdiff_t delta = p - fg->push_bytes;
-            for (uint32_t k = 0; k < fg->cmd_count; ++k) {
-                if (fg->cmds[k].push.data)
-                    fg->cmds[k].push.data = (const uint8_t *)fg->cmds[k].push.data + delta;
-            }
-            fg->push_bytes = p;
-            fg->push_cap = nc;
-        }
-        memcpy(fg->push_bytes + aligned, c.push.data, c.push.size);
-        c.push.data = fg->push_bytes + aligned;
-        fg->push_used = aligned + (uint32_t)c.push.size;
-    }
-    fg->cmds[fg->cmd_count++] = c;
-    fg->passes[fg->recording_pass].cmd_count++;
+    memcpy(fg->cmd_bytes + fg->cmd_used, bytes, size);
+    fg->cmd_used += size;
+    fg->passes[fg->recording_pass].stream_bytes += size;
 }
 
 static void fg_defer_end(Pass *p, void *user) {
@@ -669,10 +645,10 @@ static bool push_pass_node(Fg *fg, const FgPassDesc *desc) {
         fg->pass_cap = nc;
     }
     fg->passes[fg->pass_count++] = (FgPassNode){
-        .desc       = normalize_desc(fg, desc),
-        .cmd_offset = fg->cmd_count,
-        .cmd_count  = 0,
-        .live       = false
+        .desc          = normalize_desc(fg, desc),
+        .stream_offset = fg->cmd_used,
+        .stream_bytes  = 0,
+        .live          = false
     };
     return true;
 }
@@ -683,12 +659,12 @@ Pass *fg_pass(Fg *fg, const FgPassDesc *desc) {
     fg->recording_pass = fg->pass_count - 1u;
     const FgPassDesc *nd = &fg->passes[fg->recording_pass].desc;
     Pass *p = pass_open_deferred(fg->gpu, nd->kind, nd->width, nd->height, fg_defer_emit, fg_defer_end, fg);
+    if (HANDLE_VALID(nd->pipe))
+        bind_pipe(p, nd->pipe);
     uint64_t state_bits = 0;
     memcpy(&state_bits, &nd->state, sizeof state_bits);
     if (state_bits)
         set_state(p, nd->state);
-    if (HANDLE_VALID(nd->pipe))
-        bind_pipe(p, nd->pipe);
     return p;
 }
 
@@ -1898,8 +1874,8 @@ bool fg_execute(Fg *fg, FgStats *out_stats) {
                 if (s > 0) next_subpass(rp);
                 const FgPassNode *pn = &fg->passes[cg->pass_indices[s]];
                 const FgPassDesc *sd = &pn->desc;
-                for (uint32_t ci = 0; ci < pn->cmd_count; ++ci)
-                    pass_replay_cmd(rp, &fg->cmds[pn->cmd_offset + ci]);
+                if (pn->stream_bytes)
+                    pass_replay_stream(rp, fg->cmd_bytes + pn->stream_offset, pn->stream_bytes);
                 if (sd->record) sd->record(rp, sd->user);
             }
             pass_end(rp);
@@ -1908,8 +1884,8 @@ bool fg_execute(Fg *fg, FgStats *out_stats) {
             const FgPassDesc *sd = &pn->desc;
             rp = gpu_pass_compute(cmd, &(GpuComputePass){ .name = cg->name, .pipe = cg->compute_pipe });
             if (!rp) return false;
-            for (uint32_t ci = 0; ci < pn->cmd_count; ++ci)
-                pass_replay_cmd(rp, &fg->cmds[pn->cmd_offset + ci]);
+            if (pn->stream_bytes)
+                pass_replay_stream(rp, fg->cmd_bytes + pn->stream_offset, pn->stream_bytes);
             if (sd->record) sd->record(rp, sd->user);
             pass_end(rp);
         }

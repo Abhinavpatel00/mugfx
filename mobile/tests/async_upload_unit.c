@@ -5,8 +5,8 @@
 #include <stdlib.h>
 int main(void) {
     Gpu *g=calloc(1,sizeof *g); assert(g);
-    g->buffers[1].buffer=(VkBuffer)(uintptr_t)1; g->buffers[1].generation=1;
-    g->buffers[1].size=MAX_UPLOAD_IN_FLIGHT_BYTES+1;
+    g->buf_hot[1].buffer=(VkBuffer)(uintptr_t)1; g->buf_hot[1].generation=1;
+    g->buf_hot[1].size=MAX_UPLOAD_IN_FLIGHT_BYTES+1;
     uint8_t dummy=0; Buffer b={1,1};
     assert(!HANDLE_VALID(upload_buffer_async(g,RANGE_AT(b,0,MAX_UPLOAD_IN_FLIGHT_BYTES+1),&dummy)));
     assert(strstr(gpu_error(g),"byte capacity"));

@@ -34,7 +34,7 @@ int main(void) {
     VkBufferImageCopy regions[2]={
         {.bufferOffset=0,.imageSubresource={VK_IMAGE_ASPECT_PLANE_0_BIT,0,0,1},.imageExtent={4,4,1}},
         {.bufferOffset=16,.imageSubresource={VK_IMAGE_ASPECT_PLANE_1_BIT,0,0,1},.imageExtent={2,2,1}}};
-    vkCmdCopyBufferToImage(command,g->buffers[staging.index].buffer,image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,2,regions);
+    vkCmdCopyBufferToImage(command,g->buf_hot[staging.index].buffer,image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,2,regions);
     assert(transfer_submit(g,command));
     VkChromaLocation loc=(props.optimalTilingFeatures & VK_FORMAT_FEATURE_MIDPOINT_CHROMA_SAMPLES_BIT) ? VK_CHROMA_LOCATION_MIDPOINT : VK_CHROMA_LOCATION_COSITED_EVEN;
     VkSamplerYcbcrConversionCreateInfo conversion={.sType=VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_CREATE_INFO,

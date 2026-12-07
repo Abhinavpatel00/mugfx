@@ -77,19 +77,23 @@ an upper bound, not a measurement.
 
 ## 4. BGMI (UE4.18.1): what the shipped binary shows
 
-Analysed from the phone's own install (`com.krafton.bgmilite`, pulled over adb:
-`split_config.arm64_v8a.apk` -> `lib/arm64-v8a/libUE4.so`, 249 MB, stripped).
+Analysed from the phone's own install -- no download used. The full BGMI
+package (`com.pubg.imobile`) is not on the phone: it is not installed, its
+`Android/obb/com.android.vending/com.pubg.imobile` directory is an empty leftover
+from 2023, and there is no APK for it anywhere on shared storage. What is
+installed is BGMI Lite (`com.krafton.bgmilite`), pulled over adb as
+`split_config.arm64_v8a.apk` -> `lib/arm64-v8a/libUE4.so`, 249 MB, stripped.
 
 Engine: **UE4 4.18.1**, project `ShadowTrackerExtra`, build root
 `D:\Release4.7.0\AS\UE4181` (paths recovered from the binary's string table).
 That predates descriptor indexing in UE entirely.
 
-Vulkan descriptor surface, from the 124 `vk*` entry-point names the dynamic API
-table resolves at runtime:
+Vulkan descriptor surface, from the `vk*` entry-point names the dynamic API
+table resolves at runtime (124 ASCII names plus one wide-char name, see below):
 
 | referenced | not referenced |
 |---|---|
-| `vkCreateDescriptorSetLayout`, `vkCreateDescriptorPool`, `vkDestroyDescriptorSetLayout`, `vkDestroyDescriptorPool`, `vkResetDescriptorPool`, `vkFreeDescriptorSets`, `vkUpdateDescriptorSets`, `vkCmdBindDescriptorSets` | `vkCmdPushDescriptorSetKHR`, `vkAllocateDescriptorSets` |
+| `vkCreateDescriptorSetLayout`, `vkCreateDescriptorPool`, `vkDestroyDescriptorSetLayout`, `vkDestroyDescriptorPool`, `vkResetDescriptorPool`, `vkAllocateDescriptorSets`, `vkFreeDescriptorSets`, `vkUpdateDescriptorSets`, `vkCmdBindDescriptorSets` | `vkCmdPushDescriptorSetKHR` |
 
 Instance/device extensions named by the binary: `VK_KHR_surface`,
 `VK_KHR_swapchain`, `VK_KHR_get_physical_device_properties2`,
@@ -104,13 +108,20 @@ per-draw `vkUpdateDescriptorSets` + `vkCmdBindDescriptorSets`, and uses neither
 bindless nor push descriptors -- the same shape as the bindful path here and the
 opposite of what descriptor indexing would buy.
 
-Two honest caveats:
+`vkAllocateDescriptorSets` is the one name not stored as ASCII: it appears
+exactly once, as UTF-16LE, while all 124 other entry points are narrow strings.
+That is a deliberate way to keep one call name out of a plain `strings` dump
+(the usual anti-tamper pattern), and it explains the earlier apparent absence.
+So the picture is complete and ordinary: pool create -> allocate -> update ->
+bind, reset the pool per frame.
 
-- Absence of a string is not proof of absence of a call. Everything above is
-  presence/absence in a stripped, partly protected library. The missing
-  `vkAllocateDescriptorSets` in particular is an anomaly (UE4.18 does allocate
-  sets; the pool create/reset/free entry points are all present), so treat that
-  single row as unexplained, not as "they avoid allocation".
+One honest caveat:
+
+- Absence of a string is not proof of absence of a call, and this library also
+  hides one name. Everything above is presence/absence in a stripped, partly
+  protected binary; the descriptor-indexing conclusion rests on all of: no
+  extension string, no capability/profile string, and a complete bindful flow.
+  It does not rest on any single missing name.
 - The shader ABI could not be read. `res_es3shader_obb.pak` (the Vulkan/ES3
   shader pak, 22 MB) is encrypted, not compressed: 8.00 bits/byte entropy,
   zlib ratio 0.999, no SPIR-V magic anywhere in the file and no valid pak
@@ -124,6 +135,7 @@ Two honest caveats:
 adb shell pm path com.krafton.bgmilite                 # base + split_config + obbassets
 adb pull <split_config.arm64_v8a.apk>                  # lib/arm64-v8a/libUE4.so
 strings -n 6 libUE4.so > ue4.strings
-grep -E '^vk[A-Z][A-Za-z]+$' ue4.strings | sort -u     # 124 entry points
+grep -E '^vk[A-Z][A-Za-z]+$' ue4.strings | sort -u     # 124 narrow entry points
+python3 -c "d=open('libUE4.so','rb').read(); print(d.count('vkAllocateDescriptorSets'.encode('utf-16-le')))"  # 1 wide
 grep -E '^VK_(EXT|KHR)_' ue4.strings | sort -u         # 6 extensions
 ```

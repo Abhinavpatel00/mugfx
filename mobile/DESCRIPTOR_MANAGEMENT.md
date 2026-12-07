@@ -80,7 +80,11 @@ an upper bound, not a measurement.
 Analysed from the phone's own install -- no download used. The full BGMI
 package (`com.pubg.imobile`) is not on the phone: it is not installed, its
 `Android/obb/com.android.vending/com.pubg.imobile` directory is an empty leftover
-from 2023, and there is no APK for it anywhere on shared storage. What is
+from 2023. A full-storage search found no BGMI APK either: every `*.apk` at any
+depth under `/sdcard`, every file over 100 MB, and every name containing
+pubg/bgmi/battleground were checked -- the hits are Meld, Netplay, Snaptube,
+some WhatsApp game APKs and a 1.4 MB `base.apk`, none of them BGMI. App-private
+directories of downloaders cannot be read over adb without root. What is
 installed is BGMI Lite (`com.krafton.bgmilite`), pulled over adb as
 `split_config.arm64_v8a.apk` -> `lib/arm64-v8a/libUE4.so`, 249 MB, stripped.
 

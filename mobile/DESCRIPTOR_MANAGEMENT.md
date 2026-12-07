@@ -53,8 +53,18 @@ longer grows with the draw count.
 
 Correctness on device: every uniform slice holds a distinct tint and the
 readback must equal `texture * tint[last slice]`; `api_bench` prints `ok` for
-the static, rebind and same-range modes at 64 and 256 draws. A swapped or
-truncated offset fails that check.
+the static, rebind and same-range compute modes at 64 and 256 dispatches, and
+for the graphics modes (`gfx_static`, `gfx_rebind`) at 256 and 1024 draws. A
+swapped or truncated offset fails that check. The graphics case draws a
+full-screen triangle into an offscreen RGBA8 target and reads the pixel back:
+`32 64 128` for tint 1.0 and `40 80 161` for the last of 256 slices, which is
+`texture * 1.255` -- the offset reached the draw.
+
+Per-draw cost for draws is much smaller than for dispatches and sits in the
+device noise band: 1024 full-screen draws at 64x64 record 835-1815 ns/draw with
+the uniform bound once and 877-1410 ns/draw with a rebind per draw (median of 4
+alternating passes: 993 vs 1145 ns/draw). Treat the ~0.15 us/draw difference as
+an upper bound, not a measurement.
 
 ## 3. What not to do
 

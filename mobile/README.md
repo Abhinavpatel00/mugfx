@@ -110,6 +110,11 @@ the dynamic-offset row. Per-dispatch cost in the real backend, 256 dispatches,
 | dispatch + uniform rebind | 5.58 us | 4.39 us |
 | rebind overhead | 1.56 us | 0.62 us |
 
+The same path is verified for draws: a full-screen triangle with a per-draw
+uniform rebind reads back `texture * tint[last slice]` at 256 and 1024 draws, and
+costs 993 ns/draw with the uniform bound once vs 1145 ns/draw with a rebind per
+draw (median of 4 alternating passes, inside the device's noise band).
+
 Details and the measurement protocol: `DESCRIPTOR_MANAGEMENT.md`.
 
 ## Tests

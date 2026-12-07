@@ -43,9 +43,11 @@ echo "built $OUT, pushed to /data/local/tmp/desc_mgmt (device $SERIAL)"
 
 # API-level benchmark: links the real vk_mobile backend and measures the bindful path.
 glslangValidator -V --target-env vulkan1.1 "$HERE/abi.comp" -o "$OUT/abi.comp.spv"
+glslangValidator -V --target-env vulkan1.1 "$HERE/gfx.vert" -o "$OUT/gfx.vert.spv"
+glslangValidator -V --target-env vulkan1.1 "$HERE/gfx.frag" -o "$OUT/gfx.frag.spv"
 "$CC" -std=c11 -O2 -Wall -Wextra -Werror \
     -I "$ROOT/mobile" -I "$ROOT/desktop/external/vulkan/include" -I "$ROOT/mu_lib" \
     "$ROOT/mobile/vk_mobile.c" "$HERE/api_bench.c" -o "$OUT/api_bench" -lvulkan -lm -landroid
-adb -s "$SERIAL" push "$OUT/api_bench" "$OUT/abi.comp.spv" /data/local/tmp/desc_mgmt/ >/dev/null
+adb -s "$SERIAL" push "$OUT/api_bench" "$OUT/abi.comp.spv" "$OUT/gfx.vert.spv" "$OUT/gfx.frag.spv" /data/local/tmp/desc_mgmt/ >/dev/null
 adb -s "$SERIAL" shell chmod +x /data/local/tmp/desc_mgmt/api_bench
 echo "built $OUT/api_bench (vk_mobile API bench) and pushed it to /data/local/tmp/desc_mgmt"

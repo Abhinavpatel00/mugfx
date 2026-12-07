@@ -1,0 +1,23 @@
+#version 450
+
+// Bindless texture path: one runtime-sized sampled-image array, one sampler,
+// index delivered by push constant (dynamically uniform -> no nonuniformEXT).
+#extension GL_EXT_nonuniform_qualifier : require
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform texture2D texs[];
+layout(set = 1, binding = 0) uniform sampler samp;
+layout(set = 2, binding = 0) writeonly buffer Out { vec4 v[]; } outb;
+
+layout(push_constant) uniform PC { uint iters; uint seed; uint index; uint pad; } pc;
+
+void main() {
+    vec2 uv = (vec2(gl_GlobalInvocationID.xy) + 0.5) / 64.0;
+    vec4 acc = vec4(0.0);
+    for (uint i = 0u; i < pc.iters; i++) {
+        vec2 o = vec2(float(i & 7u), float(i >> 3u)) * 0.031;
+        acc += textureLod(sampler2D(texs[pc.index], samp), uv + o, 0.0);
+    }
+    outb.v[gl_GlobalInvocationID.y * 64u + gl_GlobalInvocationID.x] = acc;
+}

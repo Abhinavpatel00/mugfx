@@ -76,7 +76,7 @@ def struct_size(struct, types, stack):
     return end
 
 
-def check(reflect, stage, entry, max_sets, bindless):
+def check(reflect, stage, entry, max_sets):
     categories_seen = {'entryPoints', 'types', 'inputs', 'outputs', 'specialization_constants',
                        'push_constants', 'separate_images', 'separate_samplers', 'images',
                        'ssbos', 'ubos', 'subpass_inputs', 'textures', 'atomic_counters',
@@ -125,14 +125,8 @@ def check(reflect, stage, entry, max_sets, bindless):
             if len(dims) != len(literal):
                 raise CheckError('array reflection is incomplete')
             if dims:
-                if len(dims) != 1 or not literal[0]:
-                    raise CheckError('multidimensional or specialization-sized descriptor arrays are unsupported by this checker')
-                n = dims[0]
-                if set_no < 3 and bindless:
-                    if n < 0 or (n and n > bindless[set_no]):
-                        raise CheckError(f'descriptor array size {n} exceeds set {set_no} capacity {bindless[set_no]}')
-                elif n != 1:
-                    raise CheckError('descriptor arrays require bindless sets 0–2 and explicit capacities')
+                if len(dims) != 1 or not literal[0] or dims[0] != 1:
+                    raise CheckError('descriptor arrays are unsupported: every binding is a single descriptor')
     pushes = reflect.get('push_constants', [])
     if len(pushes) > 1:
         raise CheckError('multiple push-constant blocks')
@@ -153,23 +147,14 @@ def main():
     p.add_argument('--entry', default='main')
     p.add_argument('--target', choices=('vulkan1.1', 'vulkan1.2', 'vulkan1.3'), default='vulkan1.1')
     p.add_argument('--max-bound-sets', type=int, default=4, help='verified effective layout count, default 4 (not physical limit alone)')
-    p.add_argument('--bindless-capacities', type=int, nargs=3, metavar=('SAMPLED', 'SAMPLER', 'STORAGE'), help='actual enabled descriptor-indexing capacities')
-    optional_caps = ('Int64', 'DrawParameters', 'MultiView', 'Float16', 'PhysicalStorageBufferAddresses',
-                     'ShaderNonUniform', 'RuntimeDescriptorArray', 'SampledImageArrayNonUniformIndexing',
-                     'StorageImageArrayNonUniformIndexing')
+    optional_caps = ('Int64', 'DrawParameters', 'MultiView', 'Float16', 'PhysicalStorageBufferAddresses')
     p.add_argument('--allow-capability', action='append', default=[], choices=optional_caps, metavar='NAME',
                    help='allow a known optional capability (does not enable or verify it): ' + ', '.join(optional_caps))
     args = p.parse_args()
     if not 1 <= args.max_bound_sets <= 10:
         p.error('--max-bound-sets must be 1..10')
-    if args.bindless_capacities and (args.target == 'vulkan1.1' or any(n < 2 for n in args.bindless_capacities) or
-                                     any(n > limit for n, limit in zip(args.bindless_capacities, (16384, 256, 4096)))):
-        p.error('bindless needs Vulkan 1.2+ and capacities 2..16384, 2..256, 2..4096')
     if not args.entry or len(args.entry.encode('utf-8')) >= 128 or '\x00' in args.entry:
         p.error('--entry must be nonempty and shorter than 128 UTF-8 bytes')
-    bindless_caps = {'ShaderNonUniform', 'RuntimeDescriptorArray', 'SampledImageArrayNonUniformIndexing', 'StorageImageArrayNonUniformIndexing'}
-    if bindless_caps.intersection(args.allow_capability) and not args.bindless_capacities:
-        p.error('descriptor-indexing capabilities require --bindless-capacities')
     if args.target == 'vulkan1.1' and {'Float16', 'PhysicalStorageBufferAddresses'}.intersection(args.allow_capability):
         p.error('Float16 and buffer device address require the backend Vulkan 1.2+ path')
     tool('spirv-val', '--target-env', args.target, args.spirv)
@@ -189,7 +174,7 @@ def main():
         reflect = json.loads(tool('spirv-cross', args.spirv, '--entry', args.entry, '--stage', args.stage, '--reflect'))
     except json.JSONDecodeError as exc:
         raise CheckError(f'invalid SPIRV-Cross reflection JSON: {exc}') from exc
-    count = check(reflect, args.stage, args.entry, args.max_bound_sets, args.bindless_capacities)
+    count = check(reflect, args.stage, args.entry, args.max_bound_sets)
     print(f'OK: {args.spirv}: {args.stage} {args.entry}, {args.target}, {count} descriptor(s); capabilities: {", ".join(caps)}')
     print('Device features, effective set count, pass declarations, resources and pipeline interfaces must still be checked by the application.')
 

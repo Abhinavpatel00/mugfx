@@ -213,7 +213,7 @@ hardware. These tests do not establish Android correctness or performance.
   `host_visible` controls public mapping, not whether the backing is host-visible.
   This can restrict allocations or performance on discrete GPUs. Access to a
   `Gpu` from multiple host threads must be externally synchronized.
-- Bindless indexing, indirect-count draws, buffer device addresses, depth
+- Indirect-count draws, buffer device addresses, depth
   resolve, multiview, shader draw parameters, and individual format features
   depend on the device and/or negotiated core version. Check `GpuInfo` and the
   resource creation result; no Vulkan 1.2 or 1.3 extension is mandatory.
@@ -377,7 +377,9 @@ this lifecycle checklist:
   `gpu_destroy()`.
 - Per-pass descriptor sets (`bind_sampled_image`, `bind_storage_image`, `bind_sampler`,
   `bind_uniform_buffer`, `bind_storage_buffer`) are hashed per `Pass` with redundant-bind
-  elision and automatic descriptor-pool overflow chaining for non-bindless mobile GPUs.
+  elision and automatic descriptor-pool overflow chaining. Descriptor indexing (bindless)
+  is not used at all: measured 2.3x slower for non-uniform texture indexing on Mali-G57 and
+  no faster than bindful for uniform indexing.
 
 ## Regression tests
 

@@ -92,31 +92,13 @@ layout(set=3,binding=0) buffer B {float x;} b;
 void main(){b.x=p.m[0][0];}''')
         self.expect(matrix, False, '--stage', 'comp', contains='exceeds 128')
 
-    def test_descriptor_array_mode_and_capacity(self):
+    def test_descriptor_arrays_rejected(self):
         b = self.compile('''layout(local_size_x=1) in;
 layout(set=0,binding=0) uniform texture2D tex[4];
 layout(set=1,binding=0) uniform sampler sm;
 layout(set=3,binding=0) buffer B {float x;} b;
 void main(){b.x=texture(sampler2D(tex[2],sm),vec2(0)).x;}''', target='vulkan1.2')
-        self.expect(b, False, '--stage', 'comp', '--target', 'vulkan1.2', contains='require bindless')
-        self.expect(b, False, '--stage', 'comp', '--target', 'vulkan1.2', '--bindless-capacities', '2', '2', '2', contains='exceeds')
-        self.expect(b, True, '--stage', 'comp', '--target', 'vulkan1.2', '--bindless-capacities', '4', '2', '2')
-        self.expect(b, False, '--stage', 'comp', '--target', 'vulkan1.1', contains='spirv-val')
-
-    def test_runtime_descriptor_array_capability_gate(self):
-        b = self.compile('''#extension GL_EXT_nonuniform_qualifier : require
-layout(local_size_x=1) in;
-layout(set=0,binding=0) uniform texture2D tex[];
-layout(set=1,binding=0) uniform sampler sm;
-layout(set=3,binding=0) buffer B {float x;} b;
-void main(){b.x=texture(sampler2D(tex[nonuniformEXT(gl_GlobalInvocationID.x)],sm),vec2(0)).x;}''', target='vulkan1.2')
-        flags = ('--stage', 'comp', '--target', 'vulkan1.2', '--bindless-capacities', '64', '32', '32')
-        self.expect(b, False, *flags, contains='RuntimeDescriptorArray')
-        self.expect(b, True, *flags, '--allow-capability', 'ShaderNonUniform',
-                    '--allow-capability', 'RuntimeDescriptorArray',
-                    '--allow-capability', 'SampledImageArrayNonUniformIndexing')
-        self.expect(b, False, '--stage', 'comp', '--target', 'vulkan1.2',
-                    '--allow-capability', 'RuntimeDescriptorArray', contains='require --bindless-capacities')
+        self.expect(b, False, '--stage', 'comp', '--target', 'vulkan1.2', contains='descriptor arrays are unsupported')
 
     def test_decoration_group_rejected_by_backend(self):
         binary = self.compile('''layout(local_size_x=1) in;

@@ -1,0 +1,22 @@
+#version 450
+
+// Bindful texture path: one combined image sampler in set 0, a uniform buffer
+// in set 1 (static or dynamic depending on the pipeline layout) and an SSBO.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D tex;
+layout(set = 1, binding = 0) uniform UBO { vec4 tint; } ubo;
+layout(set = 2, binding = 0) writeonly buffer Out { vec4 v[]; } outb;
+
+layout(push_constant) uniform PC { uint iters; uint seed; uint index; uint pad; } pc;
+
+void main() {
+    vec2 uv = (vec2(gl_GlobalInvocationID.xy) + 0.5) / 64.0;
+    vec4 acc = vec4(0.0);
+    for (uint i = 0u; i < pc.iters; i++) {
+        // Offset varies per iteration so the fetch cannot be hoisted.
+        vec2 o = vec2(float(i & 7u), float(i >> 3u)) * 0.031;
+        acc += textureLod(tex, uv + o, 0.0);
+    }
+    outb.v[gl_GlobalInvocationID.y * 64u + gl_GlobalInvocationID.x] = acc * ubo.tint;
+}

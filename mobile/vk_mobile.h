@@ -23,10 +23,13 @@
 // Implementation status: Vulkan 1.1 core minimum, single-queue submissions.
 // Optional asynchronous presentation uses frame fences and deferred pass-object
 // retirement. Timestamp profiling can use async frames; pipeline statistics
-// still force synchronous frames. Vulkan 1.2/1.3 features are used only when supported. Without
-// descriptor indexing, bindless resources are unavailable; ordinary uniform
-// and input-attachment sets also depend on maxBoundDescriptorSets and other
-// descriptor limits. Buffer device address and indirect-count draws require
+// still force synchronous frames. Vulkan 1.2/1.3 features are used only when supported.
+// Descriptors are bindful only: fixed-slot sampled images, samplers and storage
+// images, plus one uniform/storage buffer set. Descriptor indexing (bindless)
+// is never requested, so the shader ABI is identical on every device and the
+// backend never pays for runtime descriptor arrays. Uniform, storage and
+// input-attachment sets depend on maxBoundDescriptorSets and other descriptor
+// limits. Buffer device address and indirect-count draws require
 // Vulkan 1.2 features; depth resolve requires Vulkan 1.2. Synchronization uses
 // core 1.1 barriers when synchronization2 is unavailable. Caller-provided
 // SPIR-V must target the negotiated Vulkan version and enabled capabilities;
@@ -101,9 +104,6 @@
 // API budget; Vulkan guarantees at least 128 bytes of push constants.
 #define MAX_PUSH_CONSTANTS    128
 
-#define MAX_BINDLESS_TEXTURES 16384
-#define MAX_BINDLESS_SAMPLERS 256
-#define MAX_BINDLESS_STORAGE  4096
 #define MAX_PIPELINES         512
 #define MAX_SPEC_CONSTANTS    8
 
@@ -417,10 +417,6 @@ typedef struct GpuDesc {
     bool enable_gpu_based_validation;
     bool enable_debug_printf;       // Vulkan 1.3 non-semantic shader information
 
-    uint32_t bindless_sampled_image_count;
-    uint32_t bindless_sampler_count;
-    uint32_t bindless_storage_image_count;
-
     bool enable_pipeline_stats;
     bool enable_graphics_profiler;
 
@@ -473,7 +469,6 @@ typedef struct GpuInfo {
 
     bool unified_memory;            // at least one memory type is host-visible and device-local
     bool lazy_transient_memory;     // LAZILY_ALLOCATED tile-only memory
-    bool descriptor_indexing;
     bool synchronization2;
     bool multiview;
     bool android_hardware_buffer_import;
@@ -717,18 +712,8 @@ void image_destroy(Gpu *g, Image img);
 void sampler_destroy(Gpu *g, Sampler s);
 
 // ============================================================
-// 7. BINDLESS DESCRIPTOR IDS AND THE SHADER ABI
+// 7. BUFFER INFO AND THE SHADER ABI
 // ============================================================
-//
-// Sampled images, storage images and samplers are three separate descriptor
-// arrays; these return the index a shader uses to reach one of them.
-
-uint32_t image_sampled_id(const Gpu *g, Image img);
-uint32_t image_storage_id(const Gpu *g, Image img);
-uint32_t sampler_id(const Gpu *g, Sampler sampler);
-
-uint32_t image_sub_sampled_id(Gpu *g, ImageSub sub);
-uint32_t image_sub_storage_id(Gpu *g, ImageSub sub);
 
 typedef struct BufferInfo {
     uint64_t address;
@@ -1365,7 +1350,7 @@ void     gpu_cmd_wait_event(GpuCmd *cmd, GpuEvent ev,
                             const GpuImgBarrier *imgs, uint32_t img_count,
                             const GpuBufBarrier *bufs, uint32_t buf_count);
 
-// Aliased transient heap + reserved image slot HAL (no bindless needed)
+// Aliased transient heap + reserved image slot HAL
 typedef struct GpuHeapInfo {
     uint64_t size;
     uint64_t alignment;
@@ -1410,7 +1395,6 @@ void bind_storage_buffer(Pass *p, Range storage_range);
 // Bindful set-0 sampled image (slots 0..7), set-1 sampler (slots 0..3) and
 // set-2 storage image (slots 0..3) bindings work without descriptor indexing.
 // Each slot state is flushed lazily into cached descriptor sets before draws/dispatches.
-// On a bindless device these override that set until bind_bindless_resources().
 void bind_sampled_image(Pass *p, ImageSub image);
 void bind_sampled_image_at(Pass *p, uint32_t slot, ImageSub image);
 void bind_sampler(Pass *p, Sampler sampler);
@@ -1421,7 +1405,6 @@ void bind_tile_input(Pass *p, uint32_t input_slot, ImageSub image);
 static inline void bind_input_attachment(Pass *p, uint32_t input_slot, ImageSub image) {
     bind_tile_input(p, input_slot, image);
 }
-void bind_bindless_resources(Pass *p);
 
 // Viewport and scissor are the only dynamic states in this API. A graphics pass
 // opens with both covering the whole pass, so you only touch them when you
@@ -1642,7 +1625,7 @@ void profile_end(Gpu *g);
     _Static_assert((sizeof(name) & 3u) == 0u,                       \
                    #name " push size must be a multiple of 4 bytes")
 
-// Compact deferred command-stream hook (used by fg_mobile.h without bindless)
+// Compact deferred command-stream hook (used by fg_mobile.h)
 typedef enum GpuPassOp {
     GPU_OP_BIND_PIPE = 1,
     GPU_OP_SET_STATE,

@@ -36,21 +36,13 @@ application has verified the effective backend layout count, pass it explicitly:
 python3 tools/check_spirv.py input.frag.spv --stage frag --max-bound-sets 6
 ```
 
-For a shader requiring bindless descriptor arrays, specify the actual enabled
-capacities, target Vulkan 1.2 or newer, and explicitly allow its optional
-capabilities after auditing them against the target:
-
-```sh
-python3 tools/check_spirv.py shader.spv --stage frag --target vulkan1.2 \
-  --bindless-capacities 64 32 32 \
-  --allow-capability ShaderNonUniform --allow-capability RuntimeDescriptorArray \
-  --allow-capability SampledImageArrayNonUniformIndexing
-```
+Descriptor arrays are not supported: every binding is a single descriptor, so
+the checker rejects any array binding.
 
 Repeat `--allow-capability` only for the known optional capabilities actually
 required and supported/enabled on the target. The conservative default allows
 only `Shader`, `Matrix`, and `InputAttachment`; the CLI help and source list the
-optional names. Capacities and optional capability flags are assertions supplied
+optional names. Optional capability flags are assertions supplied
 by the caller, **not** device queries, feature enablement, or proof of support.
 For example, allowing `Int64` does not make a device support it. Some device
 requirements are not expressed as a distinct SPIR-V capability (for example,

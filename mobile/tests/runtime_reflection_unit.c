@@ -1,5 +1,5 @@
 // Directly exercises optional-layout/feature branches without pretending a
-// software Vulkan device supports bindless descriptors.
+// software Vulkan device supports descriptor arrays.
 #define VK_MOBILE_WITH_SPIRV_REFLECT
 #include "vk_mobile.c"
 #include <assert.h>
@@ -42,14 +42,11 @@ int main(int argc, char **argv) {
     ShaderSlot runtime = {0}, fixed = {0}, int64 = {0};
     load(&runtime, argv[1]); load(&fixed, argv[2]); load(&int64, argv[3]);
     PipeDesc d = {0};
+    // Descriptors are bindful only: runtime arrays and fixed arrays are both rejected.
     assert(!reflected_shader_compatible(g, &runtime, "main", SPV_REFLECT_SHADER_STAGE_COMPUTE_BIT, &d));
     assert(strstr(gpu_error(g), "descriptor array"));
-    g->bindless = true; g->sampled_capacity = 4; g->sampler_capacity = 2; g->storage_capacity = 2;
-    assert(reflected_shader_compatible(g, &runtime, "main", SPV_REFLECT_SHADER_STAGE_COMPUTE_BIT, &d));
-    assert(reflected_shader_compatible(g, &fixed, "main", SPV_REFLECT_SHADER_STAGE_COMPUTE_BIT, &d));
-    g->sampled_capacity = 3;
     assert(!reflected_shader_compatible(g, &fixed, "main", SPV_REFLECT_SHADER_STAGE_COMPUTE_BIT, &d));
-    assert(strstr(gpu_error(g), "capacity 3"));
+    assert(strstr(gpu_error(g), "descriptor array"));
     assert(!reflected_capabilities_supported(g, &int64.reflect));
     assert(strstr(gpu_error(g), "shaderInt64"));
     g->shader_features.shaderInt64 = VK_TRUE;
@@ -57,5 +54,5 @@ int main(int argc, char **argv) {
     assert(reflected_shader_compatible(g, &int64, "main", SPV_REFLECT_SHADER_STAGE_COMPUTE_BIT, &d));
     spvReflectDestroyShaderModule(&runtime.reflect); spvReflectDestroyShaderModule(&fixed.reflect);
     spvReflectDestroyShaderModule(&int64.reflect); free(g);
-    puts("runtime reflection synthetic bindless and Int64 checks passed (no device coverage)");
+    puts("runtime reflection synthetic bindful-only and Int64 checks passed (no device coverage)");
 }

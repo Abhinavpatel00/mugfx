@@ -72,24 +72,49 @@ reports selected Vulkan memory types and backend allocation counts without chang
 Android applications live in their own repositories and consume `vk_mobile` as
 a library. Little Garden is the reference launcher and is not shipped here.
 
-## Bindless vs bindful (measured on Mali-G57 MC2)
+## Descriptors: bindful only (measured on Mali-G57 MC2)
 
-A fair benchmark (power-of-two texture masks, no `%` inside loops) measured per
-dispatch on the actual device:
+`vk_mobile` is bindful only; descriptor indexing is never requested, so the
+shader ABI is identical on every device. Sets 0-8 are explicit fixed bindings
+(sampled images, samplers, storage images, storage buffer, uniform buffer, input
+attachments) and push constants are capped at 128 bytes.
 
-| Path | ms | vs fixed |
+Measurements on the reference device (CPH2495, Mali-G57 MC2, Android 15,
+Vulkan 1.3.278), reproducible with `bench/desc_mgmt`:
+
+GPU cost, one dispatch of 4096 invocations x 4096 texture fetches (median of 3):
+
+| path | ms | vs bindful |
 |---|---|---|
-| fixed (uniform indices) | 27.94 | — |
-| uniform bindless | 29.21 | +4.6% |
-| constant-index bindless | 28.22 | +1.0% |
-| non-uniform (1 tex) | 41.40 | +48% |
-| non-uniform (256 tex) | 1500.21 | +5270% |
+| bindful, texture fixed in the set | 5.6 | - |
+| bindful, update + bind per dispatch | 5.6 | - |
+| bindless, dynamically uniform index | 6.0 | +7% (noise) |
+| bindless, non-uniform (per-invocation) index | 13.6 | **+143%** |
 
-Bindful is fastest, and non-uniform bindless is catastrophic on Mali. So `vk_mobile`
-is bindful-first: sets 0–8 are explicit fixed bindings (sampled images, samplers,
-storage images, storage buffer, uniform buffer, input attachments), push constants
-≤ 128 bytes, and descriptor-indexing bindless is available only as an opt-in path
-(non-uniform is strongly discouraged). Applications should use the bindful path.
+CPU record cost for 256 dispatches, raw Vulkan (median of 3, us):
+
+| strategy | record |
+|---|---|
+| nothing rebound (dispatch only) | 382 |
+| update descriptor + bind, per dispatch | 420 |
+| bind with a dynamic offset, per dispatch | 404 |
+| bind a pre-written set, per dispatch | 649 |
+
+CPU record cost of the real backend (`bench/desc_mgmt/api_bench.c`, 256
+dispatches, median of 3 interleaved runs, us):
+
+| strategy | record |
+|---|---|
+| bind the uniform range once per pass | 1057 |
+| `bind_uniform_buffer()` per dispatch, distinct ranges | 1385 |
+| `bind_uniform_buffer()` per dispatch, same range (cache hit) | 1148 |
+
+So a per-draw uniform rebind costs ~1.3 us on this device, of which ~0.9 us is
+allocating and updating a snapshot descriptor set and ~0.4 us is the hash and
+`vkCmdBindDescriptorSets`. Set 3 is also the only place where dynamic offsets
+would pay: the measured plan is `UNIFORM_BUFFER_DYNAMIC`/`STORAGE_BUFFER_DYNAMIC`
+with one set per pass and offsets passed at bind time, which removes the
+allocation and update from the per-draw path.
 
 ## Tests
 

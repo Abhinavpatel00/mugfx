@@ -1386,11 +1386,14 @@ void set_state(Pass *p, DrawState state);
 void bind_vertex_buffers(Pass *p, Range stream0_positions, Range stream1_attributes);
 void bind_index_buffer(Pass *p, Range indices, IndexType index_type);
 
-// Binds a uniform range; hardware behavior is device-dependent.
+// Binds a uniform range. Set 3 is allocated once per pass with dynamic
+// descriptors, so a bind writes no descriptor and only passes range.offset;
+// hardware behavior is device-dependent.
 void bind_uniform_buffer(Pass *p, Range uniform_range);
 // Set 3, binding 0. The range must be declared with use_storage_buffer(),
-// or as a generic shader read for read-only access. Rebinding snapshots the
-// descriptor for prior commands; writes must be declared as ACC_WRITE/RW.
+// or as a generic shader read for read-only access. Rebinding the same buffer
+// only changes the dynamic offset; a different buffer gets a fresh snapshot so
+// earlier commands keep theirs. Writes must be declared as ACC_WRITE/RW.
 void bind_storage_buffer(Pass *p, Range storage_range);
 // Bindful set-0 sampled image (slots 0..7), set-1 sampler (slots 0..3) and
 // set-2 storage image (slots 0..3) bindings work without descriptor indexing.

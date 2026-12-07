@@ -100,21 +100,17 @@ CPU record cost for 256 dispatches, raw Vulkan (median of 3, us):
 | bind with a dynamic offset, per dispatch | 404 |
 | bind a pre-written set, per dispatch | 649 |
 
-CPU record cost of the real backend (`bench/desc_mgmt/api_bench.c`, 256
-dispatches, median of 3 interleaved runs, us):
+Set 3 (`UNIFORM_BUFFER_DYNAMIC`/`STORAGE_BUFFER_DYNAMIC`) was changed to match
+the dynamic-offset row. Per-dispatch cost in the real backend, 256 dispatches,
+6 alternating A/B passes on the reference device:
 
-| strategy | record |
-|---|---|
-| bind the uniform range once per pass | 1057 |
-| `bind_uniform_buffer()` per dispatch, distinct ranges | 1385 |
-| `bind_uniform_buffer()` per dispatch, same range (cache hit) | 1148 |
+| per dispatch | before | after |
+|---|---|---|
+| dispatch + fixed binds | 4.03 us | 3.78 us |
+| dispatch + uniform rebind | 5.58 us | 4.39 us |
+| rebind overhead | 1.56 us | 0.62 us |
 
-So a per-draw uniform rebind costs ~1.3 us on this device, of which ~0.9 us is
-allocating and updating a snapshot descriptor set and ~0.4 us is the hash and
-`vkCmdBindDescriptorSets`. Set 3 is also the only place where dynamic offsets
-would pay: the measured plan is `UNIFORM_BUFFER_DYNAMIC`/`STORAGE_BUFFER_DYNAMIC`
-with one set per pass and offsets passed at bind time, which removes the
-allocation and update from the per-draw path.
+Details and the measurement protocol: `DESCRIPTOR_MANAGEMENT.md`.
 
 ## Tests
 

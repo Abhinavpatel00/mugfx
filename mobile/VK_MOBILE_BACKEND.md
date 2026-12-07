@@ -375,11 +375,13 @@ this lifecycle checklist:
 - `VkRenderPass`, `VkFramebuffer`, and `VkImageView` handles are hashed on `Gpu` and
   invalidated automatically on `image_destroy()`, `swapchain_release()`, `gpu_resize()`, and
   `gpu_destroy()`.
-- Per-pass descriptor sets (`bind_sampled_image`, `bind_storage_image`, `bind_sampler`,
-  `bind_uniform_buffer`, `bind_storage_buffer`) are hashed per `Pass` with redundant-bind
-  elision and automatic descriptor-pool overflow chaining. Descriptor indexing (bindless)
-  is not used at all: measured 2.3x slower for non-uniform texture indexing on Mali-G57 and
-  no faster than bindful for uniform indexing.
+- Per-pass descriptor sets (`bind_sampled_image`, `bind_storage_image`, `bind_sampler`)
+  are hashed per `Pass` with redundant-bind elision and automatic descriptor-pool overflow
+  chaining. Set 3 is one `*_DYNAMIC` set per pass: `bind_uniform_buffer` and
+  `bind_storage_buffer` only pass `range.offset`, so no descriptor write and no pool
+  allocation sits on the per-draw path. Descriptor indexing (bindless) is not used at all:
+  measured 2.3x slower for non-uniform texture indexing on Mali-G57 and no faster than
+  bindful for uniform indexing (see `DESCRIPTOR_MANAGEMENT.md`).
 
 ## Regression tests
 

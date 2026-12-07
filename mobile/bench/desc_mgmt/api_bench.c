@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <time.h>
 
 #define TEX 8
@@ -123,16 +124,20 @@ int main(int argc, char **argv) {
     b_out = buffer_create(g, &(BufferDesc){ .size = GRID * GRID * 16u, .usage = BUF_DEVICE, .host_visible = true });
     b_ubo = buffer_create(g, &(BufferDesc){ .size = (uint64_t)g_align * maxn, .usage = BUF_UNIFORM, .host_visible = true });
     if (!HANDLE_VALID(b_out) || !HANDLE_VALID(b_ubo)) { fprintf(stderr, "FAIL buffer: %s\n", gpu_error(g)); return 1; }
+    // Every slice carries a distinct tint so a wrong dynamic offset shows up in
+    // the readback instead of looking like success.
     BufferInfo bi = buffer_info(g, b_ubo);
     for (uint32_t i = 0; i < maxn; ++i) {
         float *f = (float *)((char *)bi.mapped + (uint64_t)g_align * i);
-        f[0] = f[1] = f[2] = f[3] = 1.0f;
+        f[0] = f[1] = f[2] = f[3] = 1.0f + (float)i;
     }
     printf("pipeline, image, sampler and buffers created\n\n");
 
     uint32_t sizes[] = { 1, 4, 16, 64, 256, 1024 };
     printf("%-10s %6s %12s %12s %12s %8s\n", "strategy", "draws", "record_us", "submit_us", "total_us", "ns/draw");
     printf("---------------------------------------------------------------\n");
+    double expect[MODE_COUNT] = { 0, 0, 0 };
+    uint32_t last_n[MODE_COUNT] = { 0, 0, 0 };
     for (int mode = 0; mode < MODE_COUNT; ++mode) {
         if (only >= 0 && mode != only) continue;
         for (size_t si = 0; si < sizeof sizes / sizeof sizes[0]; ++si) {
@@ -152,9 +157,13 @@ int main(int argc, char **argv) {
                 sub[measured] = (t2 - t1) / reps;
                 measured++;
             }
+            expect[mode] = 0.12549 * (mode == MODE_REBIND ? 1.0 + (double)(n - 1) : 1.0);
+            last_n[mode] = n;
             double a = median(rec, measured) / 1000.0, b = median(sub, measured) / 1000.0;
-            printf("%-10s %6u %12.1f %12.1f %12.1f %8.0f\n", MODE_NAME[mode], n, a, b, a + b,
-                   a * 1000.0 / n);
+            double lo = rec[0] / 1000.0;
+            for (uint32_t i = 1; i < measured; ++i) if (rec[i] / 1000.0 < lo) lo = rec[i] / 1000.0;
+            printf("%-10s %6u %12.1f %12.1f %12.1f %8.0f(med) %8.0f(min)\n", MODE_NAME[mode], n, a, b,
+                   a + b, a * 1000.0 / n, lo * 1000.0 / n);
         }
         printf("\n");
     }
@@ -165,8 +174,10 @@ int main(int argc, char **argv) {
     if (!rb) { fprintf(stderr, "FAIL readback: %s\n", gpu_error(g)); return 1; }
     DataSpan data = readback_data(g, rb);
     const float *v = data.data;
-    printf("readback[0] = %g %g %g %g (%s)\n", v[0], v[1], v[2], v[3],
-           (v[0] > 0.0f && v[0] < 1e9f) ? "ok" : "SUSPECT");
+    int mode = only >= 0 ? only : MODE_HIT;
+    printf("readback[0] = %g %g %g %g\n", v[0], v[1], v[2], v[3]);
+    printf("expected %.4f for %s at %u draws: %s\n", expect[mode], MODE_NAME[mode], last_n[mode],
+           fabs((double)v[0] - expect[mode]) <= 0.01 * expect[mode] ? "ok" : "WRONG OFFSET");
     readback_destroy(g, rb);
     gpu_destroy(g);
     return 0;

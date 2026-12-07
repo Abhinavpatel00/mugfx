@@ -73,7 +73,6 @@ static void host_arena_reset_to(HostArena *arena, size_t mark) {
 #define FB_CACHE_CAP 64u
 #define PASS_IMG_CACHE_CAP 128u
 #define PASS_SAMP_CACHE_CAP 64u
-#define PASS_BUF_CACHE_CAP 128u
 #define PROFILE_QUERIES (2u + 2u * MAX_PROFILE_SCOPES)
 
 typedef struct ViewCacheKey {
@@ -134,17 +133,6 @@ typedef struct PassSampBind {
     VkDescriptorSet set;
     uint8_t used;
 } PassSampBind;
-typedef struct PassBufKey {
-    uint32_t ssbo_index, ssbo_gen;
-    uint64_t ssbo_offset, ssbo_size;
-    uint32_t ubo_index, ubo_gen;
-    uint64_t ubo_offset, ubo_size;
-} PassBufKey;
-typedef struct PassBufBind {
-    PassBufKey key;
-    VkDescriptorSet set;
-    uint8_t used;
-} PassBufBind;
 typedef struct ImageState {
     VkImageLayout layout;
     VkPipelineStageFlags2 stages;
@@ -266,7 +254,7 @@ typedef struct RetiredPass {
     VkCommandBuffer command;
     VkRenderPass render_pass, continuation_pass;
     VkFramebuffer framebuffer;
-    VkDescriptorPool pools[6];
+    VkDescriptorPool pools[5];
     PassExtraPool *extra_pools;
     PassScratch *scratch;
     uint32_t view_count;
@@ -417,7 +405,7 @@ struct Pass {
     uint32_t width, height;
     VkRenderPass render_pass, continuation_pass;
     VkFramebuffer framebuffer;
-    VkDescriptorPool uniform_pool, storage_pool, input_pool, image_pools[3];
+    VkDescriptorPool storage_pool, input_pool, image_pools[3];
     PassExtraPool *extra_pools;
     PassImageView *extra_views;
     PassScratch *scratch;
@@ -438,10 +426,14 @@ struct Pass {
     Sampler samp_slots[BIND_SAMPLER_SLOTS];
     ImageSub storage_slots[BIND_STORAGE_SLOTS];
     Range ssbo_range, ubo_range;
+    // Set 3 is one dynamic-offset set per pass: the buffer identity lives in the
+    // descriptor and only the offsets change per draw.
+    VkDescriptorSet buffer_set;
+    Buffer buffer_set_ssbo, buffer_set_ubo;
+    uint64_t buffer_offsets[2];
     uint8_t dirty_bindful;
     PassImgBind img_binds[PASS_IMG_CACHE_CAP];
     PassSampBind samp_binds[PASS_SAMP_CACHE_CAP];
-    PassBufBind buf_binds[PASS_BUF_CACHE_CAP];
     VkViewport viewport;
     VkRect2D scissor;
     Range index_range;
@@ -920,9 +912,9 @@ Gpu *gpu_create(const GpuDesc *desc) {
     for (uint32_t i = 3; i < g->descriptor_layout_count; ++i) {
         if (i == 3) {
             VkDescriptorSetLayoutBinding bindings[2] = {
-                { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1,
+                { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, .descriptorCount = 1,
                   .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT },
-                { .binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 1,
+                { .binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, .descriptorCount = 1,
                   .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT }
             };
             VkDescriptorSetLayoutCreateInfo info = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
@@ -1096,7 +1088,7 @@ static void retire_frame(Gpu *g, FrameSlot *frame) {
     while (pass) {
         RetiredPass *next = pass->next;
         if (pass->command) vkFreeCommandBuffers(g->device, g->command_pool, 1, &pass->command);
-        for (uint32_t i = 0; i < 6; ++i) if (pass->pools[i]) vkDestroyDescriptorPool(g->device, pass->pools[i], NULL);
+        for (uint32_t i = 0; i < 5; ++i) if (pass->pools[i]) vkDestroyDescriptorPool(g->device, pass->pools[i], NULL);
         for (PassExtraPool *ep = pass->extra_pools; ep; ep = ep->next)
             if (ep->pool) vkDestroyDescriptorPool(g->device, ep->pool, NULL);
         destroy_pass_scratch(g, pass->scratch);
@@ -2398,8 +2390,8 @@ static RetiredPass *copy_pass_lifetime(Pass *p) {
     retired->scratch = p->scratch;
     retired->framebuffer = p->owns_framebuffer ? p->framebuffer : VK_NULL_HANDLE;
     retired->view_count = count; retired->views = views;
-    retired->pools[0] = p->uniform_pool; retired->pools[1] = p->storage_pool; retired->pools[2] = p->input_pool;
-    for (uint32_t i = 0; i < 3; ++i) retired->pools[3 + i] = p->image_pools[i];
+    retired->pools[0] = p->storage_pool; retired->pools[1] = p->input_pool;
+    for (uint32_t i = 0; i < 3; ++i) retired->pools[2 + i] = p->image_pools[i];
     for (PassExtraPool *ep = p->extra_pools; ep; ep = ep->next) {
         PassExtraPool *copy = host_arena_push(&retired->arena, sizeof *copy);
         if (copy) { copy->pool = ep->pool; copy->next = retired->extra_pools; retired->extra_pools = copy; }
@@ -5148,55 +5140,53 @@ static bool flush_bindful_descriptors(Pass *p) {
         }
     }
     if (p->dirty_bindful & (1u << BIND_STORAGE_BUFFER)) {
-        PassBufKey bkey;
-        memset(&bkey, 0, sizeof bkey);
-        bkey.ssbo_index = p->ssbo_range.buffer.index; bkey.ssbo_gen = p->ssbo_range.buffer.gen;
-        bkey.ssbo_offset = p->ssbo_range.offset;      bkey.ssbo_size = p->ssbo_range.size;
-        bkey.ubo_index = p->ubo_range.buffer.index;   bkey.ubo_gen = p->ubo_range.buffer.gen;
-        bkey.ubo_offset = p->ubo_range.offset;        bkey.ubo_size = p->ubo_range.size;
-        uint32_t bh = hash_bytes(&bkey, sizeof bkey) & (PASS_BUF_CACHE_CAP - 1u);
-        VkDescriptorSet set = VK_NULL_HANDLE;
-        uint32_t bslot = UINT32_MAX;
-        for (uint32_t step = 0; step < PASS_BUF_CACHE_CAP; ++step) {
-            uint32_t idx = (bh + step) & (PASS_BUF_CACHE_CAP - 1u);
-            if (!p->buf_binds[idx].used) { bslot = idx; break; }
-            if (memcmp(&p->buf_binds[idx].key, &bkey, sizeof bkey) == 0) { set = p->buf_binds[idx].set; break; }
-        }
-        if (!set) {
+        bool ssbo = HANDLE_VALID(p->ssbo_range.buffer), ubo = HANDLE_VALID(p->ubo_range.buffer);
+        // A different buffer changes the descriptor itself; a different offset
+        // does not. Snapshotting per distinct buffer keeps earlier draws stable.
+        bool fresh = !p->buffer_set ||
+            (HANDLE_VALID(p->buffer_set_ssbo) != ssbo) || (HANDLE_VALID(p->buffer_set_ubo) != ubo) ||
+            (ssbo && memcmp(&p->buffer_set_ssbo, &p->ssbo_range.buffer, sizeof p->ssbo_range.buffer)) ||
+            (ubo && memcmp(&p->buffer_set_ubo, &p->ubo_range.buffer, sizeof p->ubo_range.buffer));
+        if (fresh) {
             static const VkDescriptorPoolSize pool_sizes[2] = {
-                { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1024u },
-                { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1024u }
+                { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 1024u },
+                { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1024u }
             };
-            set = alloc_descriptor_with_overflow(p, &p->storage_pool, pool_sizes, 2u, 1024u,
-                                                 g->descriptor_layouts[BIND_STORAGE_BUFFER]);
+            VkDescriptorSet set = alloc_descriptor_with_overflow(p, &p->storage_pool, pool_sizes, 2u, 1024u,
+                                                                 g->descriptor_layouts[BIND_STORAGE_BUFFER]);
             if (!set) return false;
-            VkDescriptorBufferInfo binfos[2];
-            VkWriteDescriptorSet writes[2];
+            VkDescriptorBufferInfo binfos[2] = {0};
+            VkWriteDescriptorSet writes[2] = {0};
             uint32_t wc = 0;
-            if (HANDLE_VALID(p->ssbo_range.buffer)) {
-                BufferSlot *sb = &g->buffers[p->ssbo_range.buffer.index];
-                binfos[wc] = (VkDescriptorBufferInfo){ .buffer = sb->buffer, .offset = p->ssbo_range.offset, .range = p->ssbo_range.size };
+            if (ssbo) {
+                binfos[wc] = (VkDescriptorBufferInfo){ .buffer = g->buffers[p->ssbo_range.buffer.index].buffer,
+                    .offset = 0, .range = VK_WHOLE_SIZE };
                 writes[wc] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set,
-                    .dstBinding = 0u, .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &binfos[wc] };
+                    .dstBinding = 0u, .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC,
+                    .pBufferInfo = &binfos[wc] };
                 ++wc;
             }
-            if (HANDLE_VALID(p->ubo_range.buffer)) {
-                BufferSlot *ub = &g->buffers[p->ubo_range.buffer.index];
-                binfos[wc] = (VkDescriptorBufferInfo){ .buffer = ub->buffer, .offset = p->ubo_range.offset, .range = p->ubo_range.size };
+            if (ubo) {
+                binfos[wc] = (VkDescriptorBufferInfo){ .buffer = g->buffers[p->ubo_range.buffer.index].buffer,
+                    .offset = 0, .range = VK_WHOLE_SIZE };
                 writes[wc] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set,
-                    .dstBinding = 1u, .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &binfos[wc] };
+                    .dstBinding = 1u, .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+                    .pBufferInfo = &binfos[wc] };
                 ++wc;
             }
             if (wc) vkUpdateDescriptorSets(g->device, wc, writes, 0, NULL);
-            if (bslot != UINT32_MAX) {
-                p->buf_binds[bslot].key = bkey;
-                p->buf_binds[bslot].set = set;
-                p->buf_binds[bslot].used = 1;
-            }
+            p->buffer_set = set; p->buffer_set_ssbo = p->ssbo_range.buffer; p->buffer_set_ubo = p->ubo_range.buffer;
+            p->buffer_offsets[0] = p->buffer_offsets[1] = UINT64_MAX;
         }
-        if (p->bound_sets[BIND_STORAGE_BUFFER] != set) {
-            p->bound_sets[BIND_STORAGE_BUFFER] = set;
-            vkCmdBindDescriptorSets(p->command, bp, g->pipeline_layout, BIND_STORAGE_BUFFER, 1, &set, 0, NULL);
+        uint32_t offset0 = ssbo ? (uint32_t)p->ssbo_range.offset : 0;
+        uint32_t offset1 = ubo ? (uint32_t)p->ubo_range.offset : 0;
+        if (p->bound_sets[BIND_STORAGE_BUFFER] != p->buffer_set ||
+            p->buffer_offsets[0] != offset0 || p->buffer_offsets[1] != offset1) {
+            uint32_t offsets[2] = { offset0, offset1 };
+            p->bound_sets[BIND_STORAGE_BUFFER] = p->buffer_set;
+            p->buffer_offsets[0] = offset0; p->buffer_offsets[1] = offset1;
+            vkCmdBindDescriptorSets(p->command, bp, g->pipeline_layout, BIND_STORAGE_BUFFER, 1,
+                                    &p->buffer_set, 2, offsets);
         }
     }
     p->dirty_bindful = 0;
@@ -6448,7 +6438,7 @@ bool gpu_cmd_end_and_submit(Gpu *g, GpuCmd *cmd) {
     RetiredPass *rp = cmd->passes;
     while (rp) {
         RetiredPass *next = rp->next;
-        for (uint32_t i = 0; i < 6; ++i) if (rp->pools[i]) vkDestroyDescriptorPool(g->device, rp->pools[i], NULL);
+        for (uint32_t i = 0; i < 5; ++i) if (rp->pools[i]) vkDestroyDescriptorPool(g->device, rp->pools[i], NULL);
         for (PassExtraPool *ep = rp->extra_pools; ep; ep = ep->next)
             if (ep->pool) vkDestroyDescriptorPool(g->device, ep->pool, NULL);
         destroy_pass_scratch(g, rp->scratch);

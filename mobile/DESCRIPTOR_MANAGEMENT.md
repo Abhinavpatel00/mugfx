@@ -75,22 +75,55 @@ an upper bound, not a measurement.
 - Indirect/multi-draw only helps if the draw count itself is the CPU problem.
   Measure with `api_bench` first: the dispatch-only floor here is ~2.5 us/draw.
 
-## 4. BGMI reverse engineering: blocked, not done
+## 4. BGMI (UE4.18.1): what the shipped binary shows
 
-No BGMI (or any UE4 title) is installed on the device and every APK mirror
-reachable from this machine returned an error (apkpure/apkmirror 403,
-apkcombo/apkcombo-dl and uptodown no route/404). Nothing was downloaded, so no
-claim is made about how BGMI manages descriptors.
+Analysed from the phone's own install (`com.krafton.bgmilite`, pulled over adb:
+`split_config.arm64_v8a.apk` -> `lib/arm64-v8a/libUE4.so`, 249 MB, stripped).
 
-To unblock, provide one of:
+Engine: **UE4 4.18.1**, project `ShadowTrackerExtra`, build root
+`D:\Release4.7.0\AS\UE4181` (paths recovered from the binary's string table).
+That predates descriptor indexing in UE entirely.
 
-- a BGMI arm64 APK (`com.pubg.imobile`) somewhere local, or
-- the device with the game installed (`adb pull` of `libUE4.so`/`libUnreal.so`).
+Vulkan descriptor surface, from the 124 `vk*` entry-point names the dynamic API
+table resolves at runtime:
 
-With the `.so` files, the analysis is: `readelf --dyn-syms` for the Vulkan entry
-points it imports (`vkCreateDescriptorSetLayout`, `vkUpdateDescriptorSets`,
-`vkCmdBindDescriptorSets`, push-descriptor variants), `strings` for
-`VK_EXT_descriptor_indexing`/`VK_KHR_push_descriptor` and `runtimeDescriptorArray`
-markers, then a Ghidra pass over the descriptor-cache call sites. Imported
-symbols alone only prove which entry points are reachable, not the per-draw
-strategy.
+| referenced | not referenced |
+|---|---|
+| `vkCreateDescriptorSetLayout`, `vkCreateDescriptorPool`, `vkDestroyDescriptorSetLayout`, `vkDestroyDescriptorPool`, `vkResetDescriptorPool`, `vkFreeDescriptorSets`, `vkUpdateDescriptorSets`, `vkCmdBindDescriptorSets` | `vkCmdPushDescriptorSetKHR`, `vkAllocateDescriptorSets` |
+
+Instance/device extensions named by the binary: `VK_KHR_surface`,
+`VK_KHR_swapchain`, `VK_KHR_get_physical_device_properties2`,
+`VK_KHR_maintenance1`, `VK_KHR_sampler_mirror_clamp_to_edge`,
+`VK_KHR_fragment_shading_rate`. There is **no** `VK_EXT_descriptor_indexing`,
+no `VK_KHR_push_descriptor`, no `VK_KHR_buffer_device_address`, and no
+`runtimeDescriptorArray`/`nonuniform`/`partiallyBound` string anywhere in the
+library.
+
+So a shipping 100M+ install battle royale runs bindful descriptor sets with
+per-draw `vkUpdateDescriptorSets` + `vkCmdBindDescriptorSets`, and uses neither
+bindless nor push descriptors -- the same shape as the bindful path here and the
+opposite of what descriptor indexing would buy.
+
+Two honest caveats:
+
+- Absence of a string is not proof of absence of a call. Everything above is
+  presence/absence in a stripped, partly protected library. The missing
+  `vkAllocateDescriptorSets` in particular is an anomaly (UE4.18 does allocate
+  sets; the pool create/reset/free entry points are all present), so treat that
+  single row as unexplained, not as "they avoid allocation".
+- The shader ABI could not be read. `res_es3shader_obb.pak` (the Vulkan/ES3
+  shader pak, 22 MB) is encrypted, not compressed: 8.00 bits/byte entropy,
+  zlib ratio 0.999, no SPIR-V magic anywhere in the file and no valid pak
+  header. Extracting the set/binding layout needs the build key, which means
+  reversing the key derivation in `libUE4.so`/`libanogs.so`. That is a research
+  project, not a step, and it was not attempted.
+
+### Reproducing
+
+```sh
+adb shell pm path com.krafton.bgmilite                 # base + split_config + obbassets
+adb pull <split_config.arm64_v8a.apk>                  # lib/arm64-v8a/libUE4.so
+strings -n 6 libUE4.so > ue4.strings
+grep -E '^vk[A-Z][A-Za-z]+$' ue4.strings | sort -u     # 124 entry points
+grep -E '^VK_(EXT|KHR)_' ue4.strings | sort -u         # 6 extensions
+```

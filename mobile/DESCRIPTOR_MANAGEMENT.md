@@ -135,11 +135,18 @@ One honest caveat:
 
 ### Reproducing
 
+One command, straight off the connected phone, no internet:
+
 ```sh
-adb shell pm path com.krafton.bgmilite                 # base + split_config + obbassets
-adb pull <split_config.arm64_v8a.apk>                  # lib/arm64-v8a/libUE4.so
-strings -n 6 libUE4.so > ue4.strings
-grep -E '^vk[A-Z][A-Za-z]+$' ue4.strings | sort -u     # 124 narrow entry points
-python3 -c "d=open('libUE4.so','rb').read(); print(d.count('vkAllocateDescriptorSets'.encode('utf-16-le')))"  # 1 wide
-grep -E '^VK_(EXT|KHR)_' ue4.strings | sort -u         # 6 extensions
+sh tools/bgmi_re.sh                          # com.pubg.imobile by default
+sh tools/bgmi_re.sh com.krafton.bgmilite     # BGMI Lite, what is installed here
 ```
+
+It pulls the base + split APKs for the package over adb, extracts
+`lib/arm64-v8a/libUE4.so`, and prints the engine build path, the named `VK_*`
+extensions, and a per-entry-point table that marks names stored as ASCII,
+stored as UTF-16, or absent -- which is what turned `vkAllocateDescriptorSets`
+from "missing" into "hidden".
+
+Current output for `com.pubg.imobile`: `not installed on <serial>` (exit 2).
+For `com.krafton.bgmilite` it reproduces the table above.

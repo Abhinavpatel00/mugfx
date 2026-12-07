@@ -433,6 +433,7 @@ typedef struct GpuDesc {
     DataSpan initial_pipeline_cache;
 
     bool vsync;
+    bool prefer_srgb_swapchain;         // pick an *_SRGB surface format when available
     bool handle_surface_pre_rotation;   // rotate in the vertex shader
     // Queue up to FRAMES_IN_FLIGHT frames without waiting after each pass.
     // Pipeline statistics force synchronous frames. Uploads/readbacks,

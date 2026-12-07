@@ -8,6 +8,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#define MU_LOG_TAG "vk_mobile"
+#include "mu/mu_log.h"
 #include "mu/mu_vm_arena.h"
 #include "mu/mu_perf.h"
 #include "mu/mu_offset_allocator.h"
@@ -345,6 +347,7 @@ struct Gpu {
     uint32_t swap_count, swap_index;
     VkSurfaceTransformFlagBitsKHR swap_transform;
     bool frame_active, surface_enabled, swapchain_enabled, vsync, pre_rotate, resizing_images;
+    bool prefer_srgb_swapchain;
     bool hardware_buffer_enabled, sampler_anisotropy, texture_etc2, texture_astc, has_memory_budget;
     uint64_t oa_pool_seq;
 #ifdef __ANDROID__
@@ -521,12 +524,7 @@ static void backend_free_memory(Gpu *g, VkDeviceMemory memory) {
 }
 
 static void log_failure(const char *message, const char *func, int line) {
-#ifdef __ANDROID__
-    __android_log_print(ANDROID_LOG_ERROR, "vk_mobile", "%s (%s:%d)", message, func, line);
-#else
-    fprintf(stderr, "vk_mobile: %s (%s:%d)\n", message, func, line);
-    fflush(stderr);
-#endif
+    LOGE("%s (%s:%d)", message, func, line);
 }
 
 // The message is logged where the failure happens, with its source location,
@@ -718,6 +716,7 @@ Gpu *gpu_create(const GpuDesc *desc) {
     VkValidationFeaturesEXT validation_features = { .sType = VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT,
         .enabledValidationFeatureCount = requested_count, .pEnabledValidationFeatures = requested_features };
     g->vsync = desc->vsync; g->pre_rotate = desc->handle_surface_pre_rotation;
+    g->prefer_srgb_swapchain = desc->prefer_srgb_swapchain;
     VkInstanceCreateInfo ic = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
         .pNext = requested_count ? &validation_features : NULL,
         .pApplicationInfo = &app, .enabledLayerCount = validation ? 1u : 0u,
@@ -904,10 +903,12 @@ Gpu *gpu_create(const GpuDesc *desc) {
         if (vkCreateQueryPool(g->device, &stats, NULL, &g->pipeline_stats_pool) != VK_SUCCESS) goto error;
     }
     if (desc->enable_graphics_profiler) {
-        if (!g->timestamp_bits) goto error;
+        if (!g->timestamp_bits) { fail(g, "graphics profiler requested but the queue has no timestamp support"); goto error; }
         VkQueryPoolCreateInfo query = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
             .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = PROFILE_QUERIES * (g->async_frames ? FRAMES_IN_FLIGHT + 1u : 1u) };
-        if (vkCreateQueryPool(g->device, &query, NULL, &g->timestamp_pool) != VK_SUCCESS) goto error;
+        if (vkCreateQueryPool(g->device, &query, NULL, &g->timestamp_pool) != VK_SUCCESS) {
+            fail(g, "timestamp query pool creation failed"); goto error;
+        }
     }
     vkGetDeviceQueue(g->device, g->queue_family, 0, &g->queue);
     VkPipelineCacheCreateInfo cache = { .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
@@ -1079,6 +1080,7 @@ Gpu *gpu_create(const GpuDesc *desc) {
     g->stats.pipeline_stats_valid = g->pipeline_stats_pool != VK_NULL_HANDLE;
     return g;
 error:
+    if (!g->error[0]) log_failure("GPU creation failed", "gpu_create", 0);
     for (uint32_t i = 0; i < FRAMES_IN_FLIGHT; ++i) {
         if (g->frames[i].acquire) vkDestroySemaphore(g->device, g->frames[i].acquire, NULL);
         if (g->frames[i].fence) vkDestroyFence(g->device, g->frames[i].fence, NULL);
@@ -4671,7 +4673,14 @@ static bool swapchain_create(Gpu *g) {
         host_arena_reset_to(&g->scratch_arena, mark); fail(g, "surface format query failed"); return false;
     }
     VkSurfaceFormatKHR chosen = {0}; Format public_format = FMT_NONE;
-    for (uint32_t i = 0; i < count; ++i) {
+    if (g->prefer_srgb_swapchain) {
+        for (uint32_t i = 0; i < count; ++i) {
+            Format format = formats[i].format == VK_FORMAT_B8G8R8A8_SRGB ? FMT_BGRA8_SRGB :
+                formats[i].format == VK_FORMAT_R8G8B8A8_SRGB ? FMT_RGBA8_SRGB : FMT_NONE;
+            if (format != FMT_NONE) { chosen = formats[i]; public_format = format; break; }
+        }
+    }
+    if (public_format == FMT_NONE) for (uint32_t i = 0; i < count; ++i) {
         Format format = formats[i].format == VK_FORMAT_B8G8R8A8_UNORM ? FMT_BGRA8_UNORM :
             formats[i].format == VK_FORMAT_B8G8R8A8_SRGB ? FMT_BGRA8_SRGB :
             formats[i].format == VK_FORMAT_R8G8B8A8_UNORM ? FMT_RGBA8_UNORM :
@@ -4722,6 +4731,8 @@ static bool swapchain_create(Gpu *g) {
     if (vkCreateSwapchainKHR(g->device, &create, NULL, &g->swapchain) != VK_SUCCESS) {
         fail(g, "swapchain creation failed"); return false;
     }
+    LOGI("swapchain %ux%u fmt=%d present=%s", extent.width, extent.height, (int)public_format,
+         mode == VK_PRESENT_MODE_MAILBOX_KHR ? "mailbox" : "fifo");
     VkImage images[16]; count = 16;
     if (vkGetSwapchainImagesKHR(g->device, g->swapchain, &count, images) != VK_SUCCESS || !count || count > 16) {
         fail(g, "swapchain image query failed"); swapchain_release(g); return false;
@@ -4922,8 +4933,8 @@ void frame_end(Gpu *g) {
             frame->profile_pending = true;
         }
         if (g->profile_depth) { fail(g, "unclosed profile scope"); g->profile_depth = 0; }
-        if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR) (void)swapchain_create(g);
-        else if (result != VK_SUCCESS) { fail(g, "presentation failed"); swapchain_release(g); }
+        if (result == VK_ERROR_OUT_OF_DATE_KHR) (void)swapchain_create(g);
+        else if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) { fail(g, "presentation failed"); swapchain_release(g); }
         return;
     }
     if (result == VK_SUCCESS) {
@@ -4954,8 +4965,8 @@ void frame_end(Gpu *g) {
         }
     }
     if (g->profile_depth) { fail(g, "unclosed profile scope"); g->profile_depth = 0; }
-    if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR) (void)swapchain_create(g);
-    else if (result != VK_SUCCESS) fail(g, "presentation failed");
+    if (result == VK_ERROR_OUT_OF_DATE_KHR) (void)swapchain_create(g);
+    else if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) fail(g, "presentation failed");
 }
 Format frame_format(const Gpu *g) {
     if (!g || !g->swap_count) return FMT_NONE;

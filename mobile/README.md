@@ -1,5 +1,10 @@
 # mobile — `vk_mobile`, a mobile-first Vulkan API
 
+> **New to the mobile API? Start with [`API_GUIDE.md`](API_GUIDE.md).** It is the
+> end-to-end guide: build/link recipe, Android 11 / Vulkan 1.0 manifest,
+> lifecycle, frame graph, resources, shaders/pipelines, input and resolution
+> scaling, profiling, pipeline cache, pitfalls, and a task-to-API index.
+
 `vk_mobile.h` is the public interface and `vk_mobile.c` is its single-queue
 Vulkan implementation. Its render-pass, framebuffer, image-view and descriptor
 caches are implemented in `vk_mobile.c`. `pass_cache.c` is a separate working
@@ -38,7 +43,7 @@ cc -std=c11 -O2 -Wall -Wextra -Werror \
   your_app.c vk_mobile.c pass_cache.c -lvulkan -lm
 ```
 
-Vulkan 1.1 core is the minimum; newer optional capabilities are negotiated and
+Vulkan 1.0 core is the minimum; newer optional capabilities are negotiated and
 reported through `gpu_info()`. GLSL source compilation (instead of precompiled
 SPIR-V) requires `VK_MOBILE_WITH_SHADERC` and shaderc at build and link time.
 The optional runtime-reflection build and its limitations are described in
@@ -54,6 +59,7 @@ reports selected Vulkan memory types and backend allocation counts without chang
 
 | Path | What it is |
 |---|---|
+| `API_GUIDE.md` | **Start here.** End-to-end usage guide for Android apps. |
 | `vk_mobile.h` / `vk_mobile.c` | The API and its Vulkan backend. |
 | `pass_cache.c` | Independent pass-cache sketch and host-only self-test; not used by `vk_mobile.c`. |
 | `draw_count_expand_spv.inc`, `android_ycbcr_spv.inc` | Embedded SPIR-V used by the backend. |

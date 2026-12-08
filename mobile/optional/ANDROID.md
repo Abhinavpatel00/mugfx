@@ -1,5 +1,9 @@
 # Reusable Android Kit (`mobile/`)
 
+> For a full walkthrough of the mobile API (startup, frame loop, resources,
+> shaders, input scaling, profiling and pitfalls), read
+> [`../API_GUIDE.md`](../API_GUIDE.md) first. This file is the kit/build summary.
+
 `mobile/` provides reusable NDK runtime helpers, a cached `arm64-v8a` archive target, and a single-command APK packager. All `.o`, `.a`, keystore, and APK artifacts live under `mobile/build/android/`.
 
 ## Components

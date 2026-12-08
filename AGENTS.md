@@ -15,3 +15,7 @@ because they are broken most often:
 When in doubt, follow `desktop/AGENTS.md` — it is the house style for `vk.c`,
 `main.c`, `vk_mobile.c`, `pass_cache.c`, `platform.c` and every file in this
 repo.
+
+For mobile/Android work, start with `mobile/API_GUIDE.md`. It covers the
+Android 11 / Vulkan 1.0 setup, lifecycle, `fg_mobile` passes, resources,
+shaders/pipelines, input scaling, profiling and common pitfalls.

@@ -45,7 +45,8 @@ bash mobile/tests/run_all.sh   # full regression suite (needs a Vulkan device)
 
 The library needs the Vulkan headers in `desktop/external/vulkan/include` and
 `mu_lib`'s arena headers in `mu_lib`, both vendored here. See
-`mobile/README.md` and `mobile/VK_MOBILE_BACKEND.md` for the API, build details,
+`mobile/API_GUIDE.md` for the end-to-end Android usage guide, and
+`mobile/README.md` / `mobile/VK_MOBILE_BACKEND.md` for the API, build details,
 validation coverage and limitations.
 
 ### mui

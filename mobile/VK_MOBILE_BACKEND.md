@@ -18,7 +18,7 @@ cc -std=c11 -O2 -Wall -Wextra -Werror \
 # Link vk_mobile.o and your application with the Vulkan loader and -lm.
 ```
 
-Vulkan 1.1 core is the minimum. Newer optional capabilities are negotiated and
+Vulkan 1.0 core is the minimum. Newer optional capabilities are negotiated and
 reported through `gpu_info()`, not assumed. The baseline uses SPIR-V binaries;
 GLSL source compilation requires `VK_MOBILE_WITH_SHADERC` and shaderc at build
 and link time. Every shader and resource use must obey the declared pass and

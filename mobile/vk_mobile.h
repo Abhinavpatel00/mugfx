@@ -20,7 +20,7 @@
 //   - transient attachments may avoid external memory traffic on tile GPUs
 //   - pre-rotation can be applied in the vertex shader
 //
-// Implementation status: Vulkan 1.1 core minimum, single-queue submissions.
+// Implementation status: Vulkan 1.0 core minimum, single-queue submissions.
 // Optional asynchronous presentation uses frame fences and deferred pass-object
 // retirement. Timestamp profiling can use async frames; pipeline statistics
 // still force synchronous frames. Vulkan 1.2/1.3 features are used only when supported.
@@ -734,7 +734,7 @@ enum {
     BIND_SAMPLERS       = 1,
     BIND_STORAGE_IMAGES = 2,
     BIND_STORAGE_BUFFER = 3,  // binding 0
-    BIND_UNIFORM_BUFFER = 3,  // binding 1 (shares set 3 so 4-set Vulkan 1.1 GPUs support UBOs)
+    BIND_UNIFORM_BUFFER = 3,  // binding 1 (shares set 3 so 4-set Vulkan 1.0/1.1 GPUs support UBOs)
     BIND_INPUT_ATTACH_0 = 5,  // 5..8
     BIND_SAMPLED_SLOTS  = 8,
     BIND_SAMPLER_SLOTS  = 4,

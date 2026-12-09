@@ -621,6 +621,12 @@ Important details:
 - `frame_begin` can fail when the surface is out of date. `app_poll`/`app_begin`
   handle the common resize/suspend cases; in a custom loop, recreate the
   surface and call `gpu_resume`/`gpu_resize`, then retry.
+- `VK_SUBOPTIMAL_KHR` from acquire/present is a success code, not an error. The
+  backend records it and, when the surface extent or (with pre-rotation) the
+  transform actually changed, recreates the swapchain at the next `frame_begin`.
+  The old swapchain is retired through `oldSwapchain`, and image allocation is
+  deferred when `VK_EXT_swapchain_maintenance1`/`VK_KHR_swapchain_maintenance1`
+  is available.
 - `gpu_resize` must be called before `frame_begin`, never during a pass or a
   frame.
 

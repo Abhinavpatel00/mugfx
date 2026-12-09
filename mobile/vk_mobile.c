@@ -12,9 +12,10 @@
 #include "mu/mu_log.h"
 #include "mu/mu_vm_arena.h"
 #include "mu/mu_perf.h"
-#include "mu/mu_offset_allocator.h"
 #ifndef VK_MOBILE_EXTERNAL_OA
 #include "mu/mu_offset_allocator.c"
+#else
+#include "mu/mu_offset_allocator.h"
 #endif
 #ifdef VK_MOBILE_WITH_SHADERC
 #include <shaderc/shaderc.h>
@@ -562,7 +563,11 @@ static void backend_free_memory(Gpu *g, VkDeviceMemory memory) {
     vkFreeMemory(g->device, memory, NULL);
 }
 
+static char g_last_error[320];
+const char *gpu_last_error(void) { return g_last_error; }
+
 static void log_failure(const char *message, const char *func, int line) {
+    snprintf(g_last_error, sizeof g_last_error, "%s (%s:%d)", message, func, line);
     /* LOGE routes to logcat on Android and stderr everywhere else. */
     LOGE("%s (%s:%d)", message, func, line);
 }
@@ -691,6 +696,7 @@ static bool find_graphics_queue(Gpu *g, VkPhysicalDevice physical, uint32_t *out
 }
 
 Gpu *gpu_create(const GpuDesc *desc) {
+    g_last_error[0] = '\0';
     if (!desc || (desc->enable_gpu_based_validation && desc->enable_debug_printf) ||
         (desc->initial_pipeline_cache.size && !desc->initial_pipeline_cache.data)) return NULL;
     if (desc->size_of_cpu_pool > SIZE_MAX) return NULL;

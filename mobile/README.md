@@ -49,7 +49,9 @@ SPIR-V) requires `VK_MOBILE_WITH_SHADERC` and shaderc at build and link time.
 The optional runtime-reflection build and its limitations are described in
 [`VK_MOBILE_BACKEND.md`](VK_MOBILE_BACKEND.md#optional-runtime-shader-reflection).
 For best-effort, app-private pipeline cache persistence, see the optional
-[POSIX cache helper](optional/README.md). The optional
+[POSIX cache helper](optional/README.md). For remote startup diagnostics, build
+a separate APK with `mobile/tools/android_apk.sh --diagnostics`; see
+[`optional/ANDROID.md`](optional/ANDROID.md#diagnostic-apks). The optional
 [asynchronous buffer-upload tickets](VK_MOBILE_BACKEND.md#optional-asynchronous-buffer-upload-tickets)
 use the existing queue; synchronous uploads remain available. Optional
 [memory allocation accounting](VK_MOBILE_BACKEND.md#optional-memory-allocation-accounting)
@@ -65,7 +67,7 @@ reports selected Vulkan memory types and backend allocation counts without chang
 | `draw_count_expand_spv.inc`, `android_ycbcr_spv.inc` | Embedded SPIR-V used by the backend. |
 | `tests/` | Regression tests (`bash tests/run_all.sh`; needs a Vulkan device). `run_runtime_cache.sh` and `run_runtime_cache_frames.sh` test runtime caches; `run_async_profile.sh` tests asynchronous timestamp profiling. |
 | `tools/` | Optional [offline SPIR-V ABI checker](tools/README.md); conservative checks do not replace device validation. |
-| `optional/` | Opt-in POSIX pipeline-cache file helper for trusted app-private storage. |
+| `optional/` | Opt-in helpers: POSIX pipeline-cache persistence and reusable diagnostic startup logs / failure sharing window (`--diagnostics`). |
 | `external/spirv-reflect/` | Minimal Apache-licensed SPIRV-Reflect source, used only by the optional runtime-reflection build. |
 | `bench/split_telemetry/` | Host-only A/B benchmark for split-diagnostic writes; its software Vulkan results are not Android performance measurements. |
 | `bench/runtime_reflection/` | Synthetic host A/B benchmark for opt-in reflection startup and executable size; not an Android performance measurement. |

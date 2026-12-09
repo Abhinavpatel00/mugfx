@@ -453,6 +453,18 @@ if (!app_fallback(&app, "TITLE", "detail text")) {
 `app_asset_required` does this automatically for assets. A shader or texture
 failure should also use `app_fallback` rather than leaving a black screen.
 
+### Diagnostic builds
+
+For remote support, build a separate diagnostic APK with
+`mobile/tools/android_apk.sh --diagnostics`. It leaves normal builds unchanged
+and adds a startup log plus a Java failure window with **Share logs**, **Save**
+and **Close** actions. `AndroidApp` writes checkpoints automatically; custom
+code can include `diagnostics.h` and use `MUGFX_DLOG` / `MUGFX_DERR`, or call
+`mugfx_diag_start` and `mugfx_diag_show_failure` from a raw lifecycle. The log
+lives at `<internalDataPath>/mugfx-diagnostics.log`. See
+[`optional/ANDROID.md`](optional/ANDROID.md#diagnostic-apks) for the full
+workflow.
+
 ### Raw lifecycle (no `AndroidApp`)
 
 If you use your own `ANativeActivity` glue, the sequence is:
@@ -460,7 +472,10 @@ If you use your own `ANativeActivity` glue, the sequence is:
 ```c
 GpuDesc desc = { .name = "mygame", .width = w, .height = h, .vsync = true };
 Gpu *g = gpu_create(&desc);
-if (!g) { /* log gpu_error? g is NULL; gpu_create logs the reason */ return; }
+if (!g) {
+    LOGE(TAG, "gpu_create failed: %s", gpu_last_error());
+    return;
+}
 
 VkAndroidSurfaceCreateInfoKHR sci = {
     .sType  = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR,
@@ -1755,7 +1770,9 @@ but its default logger writes to stderr rather than logcat. Use the terse
 `gpu_error(g)` returns the most recent failure with its source function and
 line. Every failure is also logged immediately, so a later unrelated error does
 not erase the original cause. `gpu_create` returns `NULL` on failure and logs
-the reason.
+the reason; when there is no `Gpu` to query, `gpu_last_error()` returns that
+same last backend message, including early `gpu_create` failures. It is not
+thread-safe.
 
 Define `VK_MOBILE_FAIL_FAST` at compile time to abort on the first failure
 instead of returning a nil handle. This is useful during bring-up; do not ship
@@ -1862,7 +1879,7 @@ dynamic counters. These are allocation sizes, not residency or free memory.
 | Open a Vulkan device | `gpu_create` (or `app_start`) |
 | Query features/limits | `gpu_info` |
 | Log to logcat | `LOGI`, `LOGW`, `LOGE` with `mu/mu_log.h` and `MU_LOG_TAG` |
-| Read the last backend error | `gpu_error` |
+| Read the last backend error | `gpu_error`, `gpu_last_error` (before/without a `Gpu`) |
 | Create an Android surface | `vkCreateAndroidSurfaceKHR(gpu_raw_instance(g), ...)` |
 | Attach the first surface | `gpu_set_surface` |
 | Background/foreground | `gpu_suspend`, `gpu_resume` |
@@ -1899,7 +1916,7 @@ dynamic counters. These are allocation sizes, not residency or free memory.
 | Profile | `profile_begin/end`, `frame_stats`, `gpu_profile_result` |
 | Save/load pipeline cache | `gpu_save_pipeline_cache`, `gpu_merge_pipeline_cache`, `mugfx_cache_file_load/save` |
 | Query memory | `gpu_memory_stats`, `gpu_trim` |
-| Report an error | `gpu_error`, `app_fallback` |
+| Report an error | `gpu_error`, `gpu_last_error`, `app_fallback` |
 | Get Android input | `AndroidApp.input`, `TouchPoint` |
 | Get an app-private path | `app_data_path` |
 

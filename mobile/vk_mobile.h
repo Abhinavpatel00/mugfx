@@ -583,6 +583,9 @@ bool gpu_resize(Gpu *g, uint32_t width, uint32_t height);
 // the original cause from the log. Define VK_MOBILE_FAIL_FAST at compile time
 // to abort on the first failure instead of returning a nil handle.
 const char *gpu_error(const Gpu *g);
+// Most recent backend failure, including failures where gpu_create()
+// returned NULL. Useful for diagnostics; not thread-safe.
+const char *gpu_last_error(void);
 void        gpu_wait_idle(Gpu *g);
 
 // ============================================================

@@ -27,7 +27,10 @@ VVL_SO="${VVL_ANDROID_SO:-/tmp/vvl-android/libVkLayer_khronos_validation.so}"
 USE_VALIDATION=0
 USE_REFLECT=0
 USE_CACHE_FILE=0
+USE_DIAG=0
 DO_RUN=0
+JAVAC="${JAVAC:-javac}"
+JAR="${JAR:-jar}"
 RUN_SECS=3
 EXTRA_CFLAGS=""
 SRCS=()
@@ -56,8 +59,10 @@ Options:
   --vvl <path.so>        Explicit libVkLayer_khronos_validation.so path (implies --validation)
   --reflect              Build backend with VK_MOBILE_WITH_SPIRV_REFLECT
   --pipeline-cache-file  Compile optional/pipeline_cache_file.c into app
+  --diagnostics          Diagnostic APK: startup log, share/save failure window,
+                         debuggable manifest, classes.dex; default <name>-diag.apk
   --cflags <flags>       Extra clang flags
-  --out <path.apk>       Output APK path (default: mobile/build/android/<name>.apk)
+  --out <path.apk>       Output APK path (default: mobile/build/android/<name>[-diag].apk)
   --run                  Install via adb, start NativeActivity, and print logcat
   --secs <N>             Seconds to wait before logcat dump with --run (default: 3)
   -h, --help             Show this help
@@ -81,6 +86,7 @@ while [[ $# -gt 0 ]]; do
         --vvl) VVL_SO="$2"; USE_VALIDATION=1; shift 2 ;;
         --reflect) USE_REFLECT=1; shift ;;
         --pipeline-cache-file) USE_CACHE_FILE=1; shift ;;
+        --diagnostics) USE_DIAG=1; shift ;;
         --cflags) EXTRA_CFLAGS="$2"; shift 2 ;;
         --out) OUT_APK="$2"; shift 2 ;;
         --run) DO_RUN=1; shift ;;
@@ -101,13 +107,22 @@ if [[ -z "$PACKAGE" ]]; then
     PACKAGE="com.mugfx.${clean_id}"
 fi
 [[ -n "$LABEL" ]] || LABEL="$NAME"
+if [[ $USE_DIAG -eq 1 ]]; then
+    LABEL="$LABEL Diag"
+fi
 
 ANDROID_BUILD="$MOBILE_DIR/build/android"
 OBJ_ABI="$ANDROID_BUILD/arm64-v8a"
 APP_WORK="$ANDROID_BUILD/apps/$NAME"
 APK_ROOT="$APP_WORK/apk"
 KEYSTORE="$ANDROID_BUILD/debug.keystore"
-[[ -n "$OUT_APK" ]] || OUT_APK="$ANDROID_BUILD/${NAME}.apk"
+if [[ -z "$OUT_APK" ]]; then
+    if [[ $USE_DIAG -eq 1 ]]; then
+        OUT_APK="$ANDROID_BUILD/${NAME}-diag.apk"
+    else
+        OUT_APK="$ANDROID_BUILD/${NAME}.apk"
+    fi
+fi
 
 mkdir -p "$OBJ_ABI" "$APP_WORK" "$APK_ROOT/lib/arm64-v8a" "$(dirname "$OUT_APK")"
 rm -rf "$APK_ROOT/assets" "$APK_ROOT/lib/arm64-v8a"/*.so
@@ -128,9 +143,20 @@ compile_if_stale() {
 compile_if_stale "$GLUE/android_native_app_glue.c" "$OBJ_ABI/android_native_app_glue.o"
 compile_if_stale "$MOBILE_DIR/fg_mobile.c" "$OBJ_ABI/fg_mobile.o" "${WARN_CFLAGS[@]}"
 compile_if_stale "$MOBILE_DIR/optional/fallback_screen.c" "$OBJ_ABI/fallback_screen.o" "${WARN_CFLAGS[@]}"
-compile_if_stale "$MOBILE_DIR/optional/android_app.c" "$OBJ_ABI/android_app.o" "${WARN_CFLAGS[@]}"
 
-CORE_OBJS=("$OBJ_ABI/android_native_app_glue.o" "$OBJ_ABI/fg_mobile.o" "$OBJ_ABI/android_app.o" "$OBJ_ABI/fallback_screen.o")
+if [[ $USE_DIAG -eq 1 ]]; then
+    compile_if_stale "$MOBILE_DIR/optional/android_app.c" "$OBJ_ABI/android_app_diag.o" \
+        "${WARN_CFLAGS[@]}" -DMUGFX_DIAGNOSTICS
+    compile_if_stale "$MOBILE_DIR/optional/diagnostics.c" "$OBJ_ABI/mugfx_diagnostics.o" \
+        "${WARN_CFLAGS[@]}"
+    CORE_OBJS=("$OBJ_ABI/android_native_app_glue.o" "$OBJ_ABI/fg_mobile.o"
+               "$OBJ_ABI/android_app_diag.o" "$OBJ_ABI/mugfx_diagnostics.o"
+               "$OBJ_ABI/fallback_screen.o")
+else
+    compile_if_stale "$MOBILE_DIR/optional/android_app.c" "$OBJ_ABI/android_app.o" "${WARN_CFLAGS[@]}"
+    CORE_OBJS=("$OBJ_ABI/android_native_app_glue.o" "$OBJ_ABI/fg_mobile.o"
+               "$OBJ_ABI/android_app.o" "$OBJ_ABI/fallback_screen.o")
+fi
 if [[ $USE_REFLECT -eq 1 ]]; then
     compile_if_stale "$MOBILE_DIR/vk_mobile.c" "$OBJ_ABI/vk_mobile_reflect.o" \
         "${WARN_CFLAGS[@]}" -DVK_MOBILE_WITH_SPIRV_REFLECT
@@ -179,6 +205,9 @@ fi
 # 3. Compile application C sources into build/android/apps/<name>/ and link .so
 APP_OBJS=()
 APP_FLAGS=("${BASE_CFLAGS[@]}" "${WARN_CFLAGS[@]}")
+if [[ $USE_DIAG -eq 1 ]]; then
+    APP_FLAGS+=(-DMUGFX_DIAGNOSTICS)
+fi
 for d in "${INCS[@]}"; do APP_FLAGS+=(-I"$d"); done
 for m in "${DEFS[@]}"; do APP_FLAGS+=(-D"$m"); done
 if [[ $USE_VALIDATION -eq 1 ]]; then
@@ -235,6 +264,31 @@ else
     [[ -n "$pkg_in_manifest" ]] && PACKAGE="$pkg_in_manifest"
 fi
 
+if [[ $USE_DIAG -eq 1 ]]; then
+    DIAG_MANIFEST="$APP_WORK/AndroidManifest.diag.xml"
+    cp "$MANIFEST" "$DIAG_MANIFEST"
+    sed -i 's/android:hasCode="false"/android:hasCode="true"/' "$DIAG_MANIFEST"
+    if ! grep -q 'android:hasCode=' "$DIAG_MANIFEST"; then
+        sed -i 's/<application/<application android:hasCode="true" /' "$DIAG_MANIFEST"
+    fi
+    if grep -q 'android:debuggable=' "$DIAG_MANIFEST"; then
+        sed -i 's/android:debuggable="[^"]*"/android:debuggable="true"/' "$DIAG_MANIFEST"
+    else
+        sed -i 's/<application/<application android:debuggable="true" /' "$DIAG_MANIFEST"
+    fi
+    MANIFEST="$DIAG_MANIFEST"
+
+    echo "== Diagnostics Java helper"
+    rm -rf "$APP_WORK/java-classes" "$APP_WORK/dex" "$APP_WORK/diagnostics.jar"
+    mkdir -p "$APP_WORK/java-classes" "$APP_WORK/dex"
+    "$JAVAC" -source 8 -target 8 -Xlint:-options -classpath "$PLATFORM_JAR" \
+        -d "$APP_WORK/java-classes" \
+        "$MOBILE_DIR/optional/diagnostics_java/com/mugfx/diagnostics/Diagnostics.java"
+    "$JAR" cf "$APP_WORK/diagnostics.jar" -C "$APP_WORK/java-classes" .
+    "$BUILD_TOOLS/d8" --release --min-api "$MIN_SDK" --lib "$PLATFORM_JAR" \
+        --output "$APP_WORK/dex" "$APP_WORK/diagnostics.jar"
+fi
+
 "$BUILD_TOOLS/aapt2" link \
     --manifest "$MANIFEST" \
     "${ASSET_ARG[@]}" \
@@ -242,6 +296,9 @@ fi
     -o "$APP_WORK/unaligned.apk"
 
 (cd "$APK_ROOT" && zip -q -r "$APP_WORK/unaligned.apk" lib)
+if [[ $USE_DIAG -eq 1 ]]; then
+    (cd "$APP_WORK/dex" && zip -q -0 "$APP_WORK/unaligned.apk" classes.dex)
+fi
 "$BUILD_TOOLS/zipalign" -f 4 "$APP_WORK/unaligned.apk" "$APP_WORK/aligned.apk"
 
 if [[ ! -f "$KEYSTORE" ]]; then
@@ -262,5 +319,5 @@ if [[ $DO_RUN -eq 1 ]]; then
     adb install "$OUT_APK"
     adb shell am start -W -n "${PACKAGE}/android.app.NativeActivity"
     sleep "$RUN_SECS"
-    adb logcat -d | grep -iE "(vk_mobile|mugfx_android|${NAME})[a-zA-Z0-9_]*:|VUID-|SYNC-HAZARD|Validation Error|Validation Warning|AndroidRuntime" || true
+    adb logcat -d | grep -iE "(vk_mobile|mugfx_android|mugfx_diag|${NAME})[a-zA-Z0-9_]*:|VUID-|SYNC-HAZARD|Validation Error|Validation Warning|AndroidRuntime" || true
 fi

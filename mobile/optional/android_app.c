@@ -4,6 +4,15 @@
 
 #include "fallback_screen.h"
 
+#if defined(MUGFX_DIAGNOSTICS)
+#include "diagnostics.h"
+#define APP_DLOG(...) mugfx_diag_log(__VA_ARGS__)
+#define APP_DERR(...) mugfx_diag_error(__VA_ARGS__)
+#else
+#define APP_DLOG(...) ((void)0)
+#define APP_DERR(...) ((void)0)
+#endif
+
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,46 +20,69 @@
 
 #define TAG "mugfx_android"
 
+static void app_diag_failure(AndroidApp *app) {
+#ifdef MUGFX_DIAGNOSTICS
+    if (app && app->native)
+        mugfx_diag_show_failure(app->native, app->fail_title, app->fail_detail);
+#else
+    (void)app;
+#endif
+}
+
 // Build the Gpu, surface and frame graph for the current window. On failure the
 // recorded title/detail describe what to tell the player; nothing is asserted
 // here because a phone can genuinely be missing Vulkan or a drawable window.
 static bool android_try_init(AndroidApp *app) {
     ANativeWindow *win = app->native ? app->native->window : NULL;
+    APP_DLOG("try_init: begin window=%p", (void *)win);
     snprintf(app->fail_title, sizeof app->fail_title, "%s", "NO DRAWING SURFACE");
     snprintf(app->fail_detail, sizeof app->fail_detail, "%s",
              "Android has not given the app a window to draw into yet. Bring the app to the front and retry.");
-    if (!win) return false;
+    if (!win) {
+        APP_DERR("try_init: no window");
+        return false;
+    }
 
     uint32_t w = (uint32_t)ANativeWindow_getWidth(win);
     uint32_t h = (uint32_t)ANativeWindow_getHeight(win);
-    if (!w || !h) return false;
+    APP_DLOG("try_init: window size=%ux%u", w, h);
+    if (!w || !h) {
+        APP_DERR("try_init: window has zero size");
+        return false;
+    }
 
     if (!app->gpu) {
         GpuDesc d = app->gpu_desc;
         if (!d.name) d.name = "mugfx_android";
         d.width  = w;
         d.height = h;
+        APP_DLOG("try_init: gpu_create name=%s size=%ux%u", d.name, w, h);
         app->gpu = gpu_create(&d);
         if (!app->gpu) {
             snprintf(app->fail_title, sizeof app->fail_title, "%s", "VULKAN UNAVAILABLE");
             snprintf(app->fail_detail, sizeof app->fail_detail,
-                     "This device did not provide a usable Vulkan device for %s. Update Android or the GPU driver, then retry.",
-                     d.name);
+                     "This device did not provide a usable Vulkan device for %s. Update Android or the GPU driver, then retry. (%s)",
+                     d.name, gpu_last_error());
+            APP_DERR("try_init: gpu_create failed: %s", gpu_last_error());
             return false;
         }
+        APP_DLOG("try_init: gpu_create ok");
     }
 
     VkAndroidSurfaceCreateInfoKHR sci = {
         .sType  = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR,
         .window = win
     };
+    APP_DLOG("try_init: vkCreateAndroidSurfaceKHR");
     if (vkCreateAndroidSurfaceKHR(gpu_raw_instance(app->gpu), &sci, NULL, &app->surface) != VK_SUCCESS) {
         app->surface = VK_NULL_HANDLE;
         snprintf(app->fail_title, sizeof app->fail_title, "%s", "SURFACE UNAVAILABLE");
         snprintf(app->fail_detail, sizeof app->fail_detail, "%s",
                  "The app could not attach a Vulkan surface to the Android window. Rotate the device or reopen the app, then retry.");
+        APP_DERR("try_init: vkCreateAndroidSurfaceKHR failed");
         return false;
     }
+    APP_DLOG("try_init: android surface ok");
 
     bool ok = app->gpu_has_surface
         ? gpu_resume(app->gpu, app->surface, w, h)
@@ -58,18 +90,24 @@ static bool android_try_init(AndroidApp *app) {
     if (!ok) {
         snprintf(app->fail_title, sizeof app->fail_title, "%s", "GRAPHICS SETUP FAILED");
         snprintf(app->fail_detail, sizeof app->fail_detail, "%s", gpu_error(app->gpu));
+        APP_DERR("try_init: %s failed: %s", app->gpu_has_surface ? "gpu_resume" : "gpu_set_surface",
+                 gpu_error(app->gpu));
         vkDestroySurfaceKHR(gpu_raw_instance(app->gpu), app->surface, NULL);
         app->surface = VK_NULL_HANDLE;
         return false;
     }
     app->gpu_has_surface = true;
+    APP_DLOG("try_init: swapchain ok");
 
     if (!app->fg) {
+        APP_DLOG("try_init: fg_create");
         app->fg = fg_create(app->gpu);
         if (!app->fg) {
             snprintf(app->fail_title, sizeof app->fail_title, "%s", "RENDERER SETUP FAILED");
-            snprintf(app->fail_detail, sizeof app->fail_detail, "%s",
-                     "The frame graph could not be created for this GPU. Retry, or close and reopen the app.");
+            snprintf(app->fail_detail, sizeof app->fail_detail, "%s (%s)",
+                     "The frame graph could not be created for this GPU. Retry, or close and reopen the app.",
+                     gpu_error(app->gpu));
+            APP_DERR("try_init: fg_create failed: %s", gpu_error(app->gpu));
             return false;
         }
     }
@@ -77,6 +115,7 @@ static bool android_try_init(AndroidApp *app) {
     app->width  = w;
     app->height = h;
     app->ready  = true;
+    APP_DLOG("try_init: ready %ux%u", w, h);
     return true;
 }
 
@@ -119,9 +158,12 @@ bool app_fallback(AndroidApp *app, const char *title, const char *detail) {
     snprintf(want_detail, sizeof want_detail, "%s", detail ? detail : app->fail_detail);
     memcpy(app->fail_title, want_title, sizeof want_title);
     memcpy(app->fail_detail, want_detail, sizeof want_detail);
+    APP_DERR("fallback screen: %s | %s", app->fail_title, app->fail_detail);
+    app_diag_failure(app);
 
     for (;;) {
         LOGE(TAG, "fallback screen: %s | %s", app->fail_title, app->fail_detail);
+        APP_DLOG("fallback loop: retry UI shown");
         app->showing_fallback = true;
         fallback_detach_surface(app);
 
@@ -159,9 +201,18 @@ bool app_fallback(AndroidApp *app, const char *title, const char *detail) {
         }
         app->showing_fallback = false;
 
-        if (retry && android_try_init(app)) return true;
-        if (retry) continue; // init failed again: show the new reason
+        if (retry && android_try_init(app)) {
+            APP_DLOG("fallback loop: retry succeeded");
+            return true;
+        }
+        if (retry) {
+            // init failed again: show the new reason
+            APP_DERR("fallback loop: retry failed: %s", app->fail_detail);
+            app_diag_failure(app);
+            continue;
+        }
 
+        APP_DLOG("fallback loop: exit requested");
         app->exit_requested = true;
         if (app->native->activity) ANativeActivity_finish(app->native->activity);
         return false;
@@ -169,11 +220,16 @@ bool app_fallback(AndroidApp *app, const char *title, const char *detail) {
 }
 
 static void android_init_window(AndroidApp *app) {
-    if (!android_try_init(app)) app_fallback(app, NULL, NULL);
+    APP_DLOG("lifecycle: APP_CMD_INIT_WINDOW");
+    if (!android_try_init(app)) {
+        APP_DERR("lifecycle: init failed, entering fallback");
+        app_fallback(app, NULL, NULL);
+    }
 }
 
 
 static void android_term_window(AndroidApp *app) {
+    APP_DLOG("lifecycle: APP_CMD_TERM_WINDOW");
     if (app->ready && app->on_surface_lost)
         app->on_surface_lost(app);
     app->ready = false;
@@ -196,21 +252,26 @@ static void on_app_cmd(struct android_app *native, int32_t cmd) {
         break;
     case APP_CMD_WINDOW_RESIZED:
     case APP_CMD_CONFIG_CHANGED:
+        APP_DLOG("lifecycle: resize/config cmd=%d", (int)cmd);
         if (app->ready && app->native->window) {
             uint32_t w = (uint32_t)ANativeWindow_getWidth(app->native->window);
             uint32_t h = (uint32_t)ANativeWindow_getHeight(app->native->window);
             if (w && h && (w != app->width || h != app->height)) {
+                APP_DLOG("lifecycle: gpu_resize %ux%u -> %ux%u", app->width, app->height, w, h);
                 app->width  = w;
                 app->height = h;
                 if (gpu_resize(app->gpu, w, h) && app->on_resize)
                     app->on_resize(app);
+                else
+                    APP_DERR("lifecycle: gpu_resize failed: %s", gpu_error(app->gpu));
             }
         }
         break;
-    case APP_CMD_GAINED_FOCUS: app->focused = true;  break;
-    case APP_CMD_LOST_FOCUS:   app->focused = false; break;
-    case APP_CMD_RESUME:       app->paused  = false; break;
-    case APP_CMD_PAUSE:        app->paused  = true;  break;
+    case APP_CMD_GAINED_FOCUS: app->focused = true;  APP_DLOG("lifecycle: gained focus"); break;
+    case APP_CMD_LOST_FOCUS:   app->focused = false; APP_DLOG("lifecycle: lost focus"); break;
+    case APP_CMD_RESUME:       app->paused  = false; APP_DLOG("lifecycle: resume"); break;
+    case APP_CMD_PAUSE:        app->paused  = true;  APP_DLOG("lifecycle: pause"); break;
+    case APP_CMD_DESTROY:      APP_DLOG("lifecycle: destroy"); break;
     default: break;
     }
 }
@@ -297,6 +358,12 @@ bool app_start_desc(AndroidApp *app, struct android_app *native, const GpuDesc *
     native->userData     = app;
     native->onAppCmd     = on_app_cmd;
     native->onInputEvent = on_input_event;
+#ifdef MUGFX_DIAGNOSTICS
+    const char *diag_name = app->gpu_desc.name ? app->gpu_desc.name : "mugfx_android";
+    mugfx_diag_start(native, diag_name);
+    APP_DLOG("app_start: activity=%p sdk=%d name=%s", (void *)native->activity,
+             native->activity ? (int)native->activity->sdkVersion : -1, diag_name);
+#endif
 
     while (!app->ready && !native->destroyRequested) {
         int events = 0;
@@ -354,22 +421,43 @@ bool app_poll(AndroidApp *app) {
 
 void app_quit(AndroidApp *app) {
     if (!app) return;
+    APP_DLOG("app_quit: begin");
     android_term_window(app);
     if (app->fg)  { fg_destroy(app->fg);  app->fg  = NULL; }
     if (app->gpu) { gpu_destroy(app->gpu); app->gpu = NULL; }
+#ifdef MUGFX_DIAGNOSTICS
+    mugfx_diag_dismiss();
+    mugfx_diag_stop();
+#endif
 }
 
 DataSpan app_asset(struct android_app *native, const char *rel_path) {
     if (!native || !native->activity || !native->activity->assetManager || !rel_path) return SPAN_NIL;
     AAsset *asset = AAssetManager_open(native->activity->assetManager, rel_path, AASSET_MODE_BUFFER);
-    if (!asset) { LOGE(TAG, "missing asset: %s", rel_path); return SPAN_NIL; }
+    if (!asset) {
+        LOGE(TAG, "missing asset: %s", rel_path);
+        APP_DERR("asset missing: %s", rel_path);
+        return SPAN_NIL;
+    }
     off64_t len = AAsset_getLength64(asset);
-    if (len <= 0 || len > (off64_t)(256u * 1024u * 1024u)) { AAsset_close(asset); return SPAN_NIL; }
+    if (len <= 0 || len > (off64_t)(256u * 1024u * 1024u)) {
+        AAsset_close(asset);
+        APP_DERR("asset has invalid length: %s (%lld)", rel_path, (long long)len);
+        return SPAN_NIL;
+    }
     void *buf = malloc((size_t)len);
-    if (!buf) { AAsset_close(asset); return SPAN_NIL; }
+    if (!buf) {
+        AAsset_close(asset);
+        APP_DERR("asset allocation failed: %s (%lld bytes)", rel_path, (long long)len);
+        return SPAN_NIL;
+    }
     int64_t rd = AAsset_read(asset, buf, (size_t)len);
     AAsset_close(asset);
-    if (rd != len) { free(buf); return SPAN_NIL; }
+    if (rd != len) {
+        free(buf);
+        APP_DERR("asset read failed: %s (%lld of %lld bytes)", rel_path, (long long)rd, (long long)len);
+        return SPAN_NIL;
+    }
     return (DataSpan){ .data = buf, .size = (uint32_t)len };
 }
 
@@ -381,6 +469,7 @@ DataSpan app_asset_required(struct android_app *native, const char *rel_path) {
         char what[160];
         snprintf(what, sizeof what, "%s: file is missing from the app package or unreadable.",
                  rel_path ? rel_path : "asset");
+        APP_DERR("required asset failed: %s", what);
         if (!app || !app->native || !app_fallback(app, "ASSET MISSING", what)) return SPAN_NIL;
     }
 }
@@ -403,6 +492,7 @@ ShaderId app_shader(Gpu *g, struct android_app *native, const char *rel_path, St
         char what[160];
         snprintf(what, sizeof what, "%s: %s", rel_path ? rel_path : "shader",
                  spv.data ? gpu_error(g) : "file is missing from the app package");
+        APP_DERR("shader failed: %s", what);
         if (!app || !app->native || !app_fallback(app,
                 spv.data ? "SHADER LOAD FAILED" : "SHADER FILE MISSING", what))
             return 0;

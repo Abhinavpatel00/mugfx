@@ -291,8 +291,17 @@ typedef struct RetiredDestroy {
     VkImageView *views;
     VkFramebuffer *fbs;
 } RetiredDestroy;
+typedef struct RetiredSwapchain {
+    VkSwapchainKHR swapchain;
+    VkSemaphore semaphores[16];
+    uint32_t sem_count;
+    VkFence fences[FRAMES_IN_FLIGHT];
+    uint32_t fence_count;
+} RetiredSwapchain;
+
 typedef struct FrameSlot {
     VkFence fence;
+    VkFence present_fence;
     VkSemaphore acquire;
     VkCommandBuffer final_command;
     VkCommandBuffer profile_commands[PROFILE_QUERIES];
@@ -300,7 +309,7 @@ typedef struct FrameSlot {
     RetiredPass *passes;
     RetiredDestroy *retired_destroys;
     Buffer transient;
-    bool submitted, profile_pending;
+    bool submitted, present_pending, profile_pending;
     uint64_t profile_started, profile_closed, profile_cpu_closed;
     GpuProfileResult profile;
 } FrameSlot;
@@ -345,6 +354,7 @@ struct Gpu {
     VkQueue queue;
     VkSurfaceKHR surface;
     VkSwapchainKHR swapchain;
+    RetiredSwapchain retired_swapchains[4];
     VkSemaphore image_available, render_complete;
     VkSemaphore present_semaphores[16];
     FrameSlot frames[FRAMES_IN_FLIGHT];
@@ -353,8 +363,16 @@ struct Gpu {
     Image swap_images[16];
     uint32_t swap_count, swap_index;
     VkSurfaceTransformFlagBitsKHR swap_transform;
+    bool swapchain_stale;
     bool frame_active, surface_enabled, swapchain_enabled, vsync, pre_rotate;
-    bool prefer_srgb_swapchain;
+    bool prefer_srgb_swapchain, swapchain_maintenance1;
+    bool display_timing_enabled;
+    PFN_vkGetRefreshCycleDurationGOOGLE get_refresh_cycle_google;
+    PFN_vkGetPastPresentationTimingGOOGLE get_past_present_google;
+    uint64_t refresh_duration_ns;
+    uint64_t last_actual_present_ns, present_misses;
+    float last_present_margin_ms;
+    uint32_t present_id_seq;
     bool hardware_buffer_enabled, sampler_anisotropy, texture_etc2, texture_astc, has_memory_budget;
     uint64_t oa_pool_seq;
 #ifdef __ANDROID__
@@ -739,7 +757,8 @@ Gpu *gpu_create(const GpuDesc *desc) {
     const char *layer = "VK_LAYER_KHRONOS_validation";
     const char *wanted_extensions[] = { VK_KHR_SURFACE_EXTENSION_NAME, "VK_KHR_android_surface",
         "VK_KHR_xcb_surface", "VK_KHR_xlib_surface", "VK_KHR_wayland_surface",
-        "VK_KHR_win32_surface", "VK_EXT_metal_surface", "VK_EXT_headless_surface" };
+        "VK_KHR_win32_surface", "VK_EXT_metal_surface", "VK_EXT_headless_surface",
+        "VK_KHR_get_surface_capabilities2", "VK_EXT_surface_maintenance1", "VK_KHR_surface_maintenance1" };
     const char *instance_extensions[sizeof wanted_extensions / sizeof wanted_extensions[0] + 1];
     uint32_t extension_count = 0, property_count = 0;
     if (vkEnumerateInstanceExtensionProperties(NULL, &property_count, NULL) != VK_SUCCESS) goto error;
@@ -747,10 +766,15 @@ Gpu *gpu_create(const GpuDesc *desc) {
         property_count * sizeof *extension_props) : NULL;
     if (property_count && !extension_props) goto error;
     if (vkEnumerateInstanceExtensionProperties(NULL, &property_count, extension_props) != VK_SUCCESS) goto error;
+    bool has_surf_caps2 = false, has_ext_surf_maint1 = false, has_khr_surf_maint1 = false;
     for (size_t i = 0; i < sizeof wanted_extensions / sizeof wanted_extensions[0]; ++i)
         for (uint32_t j = 0; j < property_count; ++j)
             if (!strcmp(wanted_extensions[i], extension_props[j].extensionName)) {
-                instance_extensions[extension_count++] = wanted_extensions[i]; break;
+                instance_extensions[extension_count++] = wanted_extensions[i];
+                if (!strcmp(wanted_extensions[i], "VK_KHR_get_surface_capabilities2")) has_surf_caps2 = true;
+                else if (!strcmp(wanted_extensions[i], "VK_EXT_surface_maintenance1")) has_ext_surf_maint1 = true;
+                else if (!strcmp(wanted_extensions[i], "VK_KHR_surface_maintenance1")) has_khr_surf_maint1 = true;
+                break;
             }
     g->surface_enabled = extension_count && !strcmp(instance_extensions[0], VK_KHR_SURFACE_EXTENSION_NAME);
     VkValidationFeatureEnableEXT requested_features[2]; uint32_t requested_count = 0;
@@ -810,11 +834,24 @@ Gpu *gpu_create(const GpuDesc *desc) {
     if (device_extension_count && !device_extensions) goto error;
     if (vkEnumerateDeviceExtensionProperties(g->physical, NULL, &device_extension_count, device_extensions) != VK_SUCCESS) goto error;
     bool foreign_memory = false, android_memory = false;
+    const char *swapchain_maintenance1_name = NULL;
 #ifdef __ANDROID__
     bool push_descriptor = false;
 #endif
     for (uint32_t i = 0; i < device_extension_count; ++i) {
         if (g->surface_enabled && !strcmp(device_extensions[i].extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) g->swapchain_enabled = true;
+        if (has_surf_caps2 && has_ext_surf_maint1 &&
+            !strcmp(device_extensions[i].extensionName, VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME)) {
+            swapchain_maintenance1_name = VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME;
+        }
+        if (has_surf_caps2 && has_khr_surf_maint1 &&
+            !strcmp(device_extensions[i].extensionName, "VK_KHR_swapchain_maintenance1") &&
+            !swapchain_maintenance1_name) {
+            swapchain_maintenance1_name = "VK_KHR_swapchain_maintenance1";
+        }
+        if (g->surface_enabled && !strcmp(device_extensions[i].extensionName, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME)) {
+            g->display_timing_enabled = true;
+        }
         if (!strcmp(device_extensions[i].extensionName, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME)) foreign_memory = true;
         if (!strcmp(device_extensions[i].extensionName, "VK_ANDROID_external_memory_android_hardware_buffer")) android_memory = true;
         if (g->api_version >= VK_API_VERSION_1_1 &&
@@ -823,9 +860,12 @@ Gpu *gpu_create(const GpuDesc *desc) {
         if (!strcmp(device_extensions[i].extensionName, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)) push_descriptor = true;
 #endif
     }
+    g->swapchain_maintenance1 = g->swapchain_enabled && swapchain_maintenance1_name != NULL;
+    g->display_timing_enabled = g->swapchain_enabled && g->display_timing_enabled;
     host_arena_reset_to(&g->scratch_arena, 0);
-    const char *enabled_device_extensions[8]; uint32_t enabled_device_extension_count = 0;
+    const char *enabled_device_extensions[10]; uint32_t enabled_device_extension_count = 0;
     if (g->swapchain_enabled) enabled_device_extensions[enabled_device_extension_count++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+    if (g->display_timing_enabled) enabled_device_extensions[enabled_device_extension_count++] = VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME;
     if (g->has_memory_budget) enabled_device_extensions[enabled_device_extension_count++] = VK_EXT_MEMORY_BUDGET_EXTENSION_NAME;
 #ifdef __ANDROID__
     g->hardware_buffer_enabled = (g->api_version >= VK_API_VERSION_1_1) && foreign_memory && android_memory;
@@ -852,12 +892,19 @@ Gpu *gpu_create(const GpuDesc *desc) {
     VkPhysicalDeviceMultiviewFeatures supported_multiview = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES,
         .pNext = &supported_draw_parameters };
+    VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT supported_swapchain = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT };
     VkPhysicalDeviceFeatures2 supported = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
-        .pNext = &supported_multiview };
+        .pNext = (g->swapchain_maintenance1 && g->api_version >= VK_API_VERSION_1_1)
+            ? (void *)&supported_swapchain : (void *)&supported_multiview };
+    supported_swapchain.pNext = &supported_multiview;
     if (g->api_version >= VK_API_VERSION_1_1)
         vkGetPhysicalDeviceFeatures2(g->physical, &supported);
     else
         vkGetPhysicalDeviceFeatures(g->physical, &supported.features);
+    g->swapchain_maintenance1 = g->swapchain_maintenance1 && supported_swapchain.swapchainMaintenance1;
+    if (g->swapchain_maintenance1)
+        enabled_device_extensions[enabled_device_extension_count++] = swapchain_maintenance1_name;
     VkPhysicalDeviceVulkan12Features enabled12 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
         .drawIndirectCount = supported12.drawIndirectCount,
         .shaderFloat16 = supported12.shaderFloat16 };
@@ -896,12 +943,21 @@ Gpu *gpu_create(const GpuDesc *desc) {
     VkPhysicalDeviceMultiviewFeatures enabled_multiview = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES,
         .pNext = &enabled_draw_parameters, .multiview = supported_multiview.multiview };
+    VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT enabled_swapchain = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT,
+        .pNext = &enabled_multiview, .swapchainMaintenance1 = g->swapchain_maintenance1 };
     VkDeviceCreateInfo dc = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-        .pNext = g->api_version >= VK_API_VERSION_1_1 ? (void *)&enabled_multiview : NULL,
+        .pNext = g->api_version >= VK_API_VERSION_1_1
+            ? (g->swapchain_maintenance1 ? (void *)&enabled_swapchain : (void *)&enabled_multiview) : NULL,
         .queueCreateInfoCount = 1, .pQueueCreateInfos = &qc, .pEnabledFeatures = &enabled,
         .enabledExtensionCount = enabled_device_extension_count,
         .ppEnabledExtensionNames = enabled_device_extensions };
     if (vkCreateDevice(g->physical, &dc, NULL, &g->device) != VK_SUCCESS) goto error;
+    if (g->display_timing_enabled) {
+        g->get_refresh_cycle_google = (PFN_vkGetRefreshCycleDurationGOOGLE)vkGetDeviceProcAddr(g->device, "vkGetRefreshCycleDurationGOOGLE");
+        g->get_past_present_google = (PFN_vkGetPastPresentationTimingGOOGLE)vkGetDeviceProcAddr(g->device, "vkGetPastPresentationTimingGOOGLE");
+        if (!g->get_refresh_cycle_google || !g->get_past_present_google) g->display_timing_enabled = false;
+    }
 #ifdef __ANDROID__
     if (g->hardware_buffer_enabled && push_descriptor && enabled_ycbcr.samplerYcbcrConversion) {
         g->cmd_push_descriptor = (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(g->device, "vkCmdPushDescriptorSetKHR");
@@ -914,6 +970,8 @@ Gpu *gpu_create(const GpuDesc *desc) {
         for (uint32_t i = 0; i < FRAMES_IN_FLIGHT; ++i) {
             if (vkCreateFence(g->device, &fence, NULL, &g->frames[i].fence) != VK_SUCCESS ||
                 vkCreateSemaphore(g->device, &semaphore, NULL, &g->frames[i].acquire) != VK_SUCCESS) goto error;
+            if (g->swapchain_maintenance1 &&
+                vkCreateFence(g->device, &fence, NULL, &g->frames[i].present_fence) != VK_SUCCESS) goto error;
         }
     }
     if (supported_sync.synchronization2) {
@@ -1086,11 +1144,16 @@ Gpu *gpu_create(const GpuDesc *desc) {
     for (uint32_t i = 0; i < g->memory_properties.memoryHeapCount; ++i)
         if (visible_heap[i]) info->visible_device_memory += g->memory_properties.memoryHeaps[i].size;
     g->stats.pipeline_stats_valid = g->pipeline_stats_pool != VK_NULL_HANDLE;
+    g->stats.display_timing_valid = g->display_timing_enabled && g->refresh_duration_ns > 0u;
+    g->stats.refresh_hz = g->refresh_duration_ns > 0u ? (float)(1e9 / (double)g->refresh_duration_ns) : 0.0f;
+    g->stats.present_margin_ms = g->last_present_margin_ms;
+    g->stats.present_misses = g->present_misses;
     return g;
 error:
     if (!g->error[0]) log_failure("GPU creation failed", "gpu_create", 0);
     for (uint32_t i = 0; i < FRAMES_IN_FLIGHT; ++i) {
         if (g->frames[i].acquire) vkDestroySemaphore(g->device, g->frames[i].acquire, NULL);
+        if (g->frames[i].present_fence) vkDestroyFence(g->device, g->frames[i].present_fence, NULL);
         if (g->frames[i].fence) vkDestroyFence(g->device, g->frames[i].fence, NULL);
     }
     if (g->pipeline_stats_pool) vkDestroyQueryPool(g->device, g->pipeline_stats_pool, NULL);
@@ -1211,6 +1274,32 @@ static void upload_retire_resources(Gpu *g, UploadTicketSlot *s) {
     s->command = VK_NULL_HANDLE; s->fence = VK_NULL_HANDLE;
     s->staging = VK_NULL_HANDLE; s->dst_buffer = BUFFER_NIL; s->bytes = 0;
 }
+static void retire_swapchains(Gpu *g, bool wait) {
+    for (uint32_t i = 0; i < 4u; ++i) {
+        RetiredSwapchain *rs = &g->retired_swapchains[i];
+        if (!rs->swapchain) continue;
+        if (rs->fence_count > 0u) {
+            if (wait) {
+                ++g->stats.waits.frame_fence_calls;
+                vkWaitForFences(g->device, rs->fence_count, rs->fences, VK_TRUE, UINT64_MAX);
+            } else {
+                bool all_done = true;
+                for (uint32_t f = 0; f < rs->fence_count; ++f) {
+                    if (vkGetFenceStatus(g->device, rs->fences[f]) != VK_SUCCESS) { all_done = false; break; }
+                }
+                if (!all_done) continue;
+            }
+        }
+        for (uint32_t f = 0; f < rs->fence_count; ++f) {
+            if (rs->fences[f]) vkDestroyFence(g->device, rs->fences[f], NULL);
+        }
+        for (uint32_t s = 0; s < rs->sem_count; ++s) {
+            if (rs->semaphores[s]) vkDestroySemaphore(g->device, rs->semaphores[s], NULL);
+        }
+        vkDestroySwapchainKHR(g->device, rs->swapchain, NULL);
+        *rs = (RetiredSwapchain){0};
+    }
+}
 static bool wait_and_retire(Gpu *g) {
     ++g->stats.waits.device_idle_calls;
     VkResult result = vkDeviceWaitIdle(g->device);
@@ -1223,7 +1312,12 @@ static bool wait_and_retire(Gpu *g) {
             upload_retire_resources(g, s);
             if (s->state == 1) s->state = result == VK_SUCCESS ? 2 : 3;
         }
-        if (g->async_frames) for (uint32_t i = 0; i < FRAMES_IN_FLIGHT; ++i) retire_frame(g, &g->frames[i]);
+        if (g->async_frames) for (uint32_t i = 0; i < FRAMES_IN_FLIGHT; ++i) {
+            retire_frame(g, &g->frames[i]);
+            g->frames[i].submitted = false;
+            g->frames[i].present_pending = false;
+        }
+        retire_swapchains(g, true);
     }
     if (result != VK_SUCCESS) { fail(g, "vkDeviceWaitIdle failed"); return false; }
     return true;
@@ -1281,6 +1375,7 @@ bool gpu_try_destroy(Gpu *g) {
     for (uint32_t i = 0; i < 16; ++i) if (g->present_semaphores[i]) vkDestroySemaphore(g->device, g->present_semaphores[i], NULL);
     for (uint32_t i = 0; i < FRAMES_IN_FLIGHT; ++i) {
         if (g->frames[i].acquire) vkDestroySemaphore(g->device, g->frames[i].acquire, NULL);
+        if (g->frames[i].present_fence) vkDestroyFence(g->device, g->frames[i].present_fence, NULL);
         if (g->frames[i].fence) vkDestroyFence(g->device, g->frames[i].fence, NULL);
     }
     if (g->image_available) vkDestroySemaphore(g->device, g->image_available, NULL);
@@ -2711,7 +2806,19 @@ static bool destroy_image(Gpu *g, Image img) {
     ImageHot *h = &g->img_hot[img.index];
     ImageSlot *s = &g->images[img.index];
     if (h->swapchain_image) { fail(g, "swapchain images are owned by the GPU"); return false; }
-    if (g->async_frames && !h->imported && (g->frame_active || g->frames[g->frame_slot].submitted)) {
+    uint32_t defer_slot = g->frame_slot;
+    bool can_defer = false;
+    if (g->async_frames && !h->imported) {
+        if (g->frame_active || g->frames[defer_slot].submitted) {
+            can_defer = true;
+        } else {
+            for (uint32_t k = 0; k < FRAMES_IN_FLIGHT; ++k) {
+                uint32_t s_idx = (g->frame_slot + FRAMES_IN_FLIGHT - 1u - k) % FRAMES_IN_FLIGHT;
+                if (g->frames[s_idx].submitted) { defer_slot = s_idx; can_defer = true; break; }
+            }
+        }
+    }
+    if (can_defer) {
         uint32_t view_count = 0, fb_count = 0;
         for (uint32_t i = 0; i < VIEW_CACHE_CAP; ++i) {
             ViewCacheEntry *ve = &g->view_cache[i];
@@ -2752,7 +2859,7 @@ static bool destroy_image(Gpu *g, Image img) {
                 memset(&ve->key, 0, sizeof ve->key); ve->view = VK_NULL_HANDLE; ve->occupied = 2;
                 if (g->view_cache_count) g->view_cache_count--;
             }
-            FrameSlot *frame = &g->frames[g->frame_slot];
+            FrameSlot *frame = &g->frames[defer_slot];
             rd->next = frame->retired_destroys;
             frame->retired_destroys = rd;
             uint32_t gen = h->generation + 1u; if (!gen) gen = 1;
@@ -4707,11 +4814,14 @@ void draw_indexed_indirect_count(Pass *p, DataSpan push, Range range, Range coun
 }
 
 static bool resize_frame_images(Gpu *g);
-static bool swapchain_release(Gpu *g) {
-    if (!wait_and_retire(g)) return false;
-    for (uint32_t i = 0; i < 16; ++i) {
-        if (g->present_semaphores[i]) vkDestroySemaphore(g->device, g->present_semaphores[i], NULL);
-        g->present_semaphores[i] = VK_NULL_HANDLE;
+/* Drops swap_images bookkeeping and optionally destroys present semaphores
+   immediately (set destroy_semaphores=false when deferring oldSwapchain cleanup). */
+static void swapchain_release_images_ex(Gpu *g, bool destroy_semaphores) {
+    if (destroy_semaphores) {
+        for (uint32_t i = 0; i < 16; ++i) {
+            if (g->present_semaphores[i]) vkDestroySemaphore(g->device, g->present_semaphores[i], NULL);
+            g->present_semaphores[i] = VK_NULL_HANDLE;
+        }
     }
     for (uint32_t i = 0; i < g->swap_count; ++i) {
         Image img = g->swap_images[i];
@@ -4726,11 +4836,81 @@ static bool swapchain_release(Gpu *g) {
         g->swap_images[i] = IMAGE_NIL;
     }
     g->swap_count = 0;
+}
+static bool swapchain_release(Gpu *g) {
+    if (!wait_and_retire(g)) return false;
+    swapchain_release_images_ex(g, true);
     if (g->swapchain) vkDestroySwapchainKHR(g->device, g->swapchain, NULL);
     g->swapchain = VK_NULL_HANDLE;
+    g->swapchain_stale = false;
+    g->refresh_duration_ns = 0;
     if (g->frame_active) g->profile_depth = 0;
     g->frame_active = false;
     return true;
+}
+
+static bool retire_old_swapchain_async(Gpu *g, VkSwapchainKHR old_swapchain) {
+    int free_idx = -1;
+    for (uint32_t i = 0; i < 4u; ++i) {
+        if (!g->retired_swapchains[i].swapchain) { free_idx = (int)i; break; }
+    }
+    if (free_idx < 0) {
+        retire_swapchains(g, true);
+        for (uint32_t i = 0; i < 4u; ++i) {
+            if (!g->retired_swapchains[i].swapchain) { free_idx = (int)i; break; }
+        }
+        if (free_idx < 0) return false;
+    }
+    RetiredSwapchain *rs = &g->retired_swapchains[free_idx];
+    *rs = (RetiredSwapchain){ .swapchain = old_swapchain };
+    for (uint32_t i = 0; i < 16u; ++i) {
+        if (g->present_semaphores[i]) {
+            rs->semaphores[rs->sem_count++] = g->present_semaphores[i];
+            g->present_semaphores[i] = VK_NULL_HANDLE;
+        }
+    }
+    VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .flags = VK_FENCE_CREATE_SIGNALED_BIT };
+    for (uint32_t i = 0; i < FRAMES_IN_FLIGHT; ++i) {
+        FrameSlot *fr = &g->frames[i];
+        if (!fr->present_pending || !fr->present_fence) continue;
+        VkFence replacement = VK_NULL_HANDLE;
+        if (vkCreateFence(g->device, &fci, NULL, &replacement) != VK_SUCCESS) {
+            if (rs->fence_count > 0u) {
+                ++g->stats.waits.frame_fence_calls;
+                vkWaitForFences(g->device, rs->fence_count, rs->fences, VK_TRUE, UINT64_MAX);
+            }
+            for (uint32_t f = 0; f < rs->fence_count; ++f) vkDestroyFence(g->device, rs->fences[f], NULL);
+            for (uint32_t s = 0; s < rs->sem_count; ++s) vkDestroySemaphore(g->device, rs->semaphores[s], NULL);
+            vkWaitForFences(g->device, 1, &fr->present_fence, VK_TRUE, UINT64_MAX);
+            *rs = (RetiredSwapchain){0};
+            return false;
+        }
+        rs->fences[rs->fence_count++] = fr->present_fence;
+        fr->present_fence = replacement;
+        fr->present_pending = false;
+    }
+    return true;
+}
+
+static void display_timing_poll(Gpu *g) {
+    if (!g->display_timing_enabled || !g->swapchain) return;
+    VkPastPresentationTimingGOOGLE entries[16];
+    uint32_t cnt = 16u;
+    VkResult res = g->get_past_present_google(g->device, g->swapchain, &cnt, entries);
+    while ((res == VK_SUCCESS || res == VK_INCOMPLETE) && cnt > 0u) {
+        for (uint32_t i = 0; i < cnt; ++i) {
+            const VkPastPresentationTimingGOOGLE *e = &entries[i];
+            g->last_actual_present_ns = e->actualPresentTime;
+            g->last_present_margin_ms = (float)((double)e->presentMargin / 1000000.0);
+            if (e->earliestPresentTime > 0u && g->refresh_duration_ns > 0u &&
+                e->actualPresentTime > e->earliestPresentTime + (g->refresh_duration_ns >> 1u)) {
+                ++g->present_misses;
+            }
+        }
+        if (res != VK_INCOMPLETE) break;
+        cnt = 16u;
+        res = g->get_past_present_google(g->device, g->swapchain, &cnt, entries);
+    }
 }
 
 static bool swapchain_create(Gpu *g) {
@@ -4802,16 +4982,53 @@ static bool swapchain_create(Gpu *g) {
         ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR : caps.currentTransform;
     VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
         (caps.supportedUsageFlags & (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT));
-    if (!swapchain_release(g)) return false;
+    /* Retire the previous swapchain through oldSwapchain instead of dropping it.
+       When swapchain_maintenance1 + async_frames are available, defer old_swapchain
+       and its present semaphores behind VkSwapchainPresentFenceInfoEXT (zero stall);
+       otherwise flush with wait_and_retire before teardown. */
+    VkSwapchainKHR old_swapchain = g->swapchain;
+    bool defer_old = false;
+    if (old_swapchain && g->swapchain_maintenance1 && g->async_frames) {
+        defer_old = retire_old_swapchain_async(g, old_swapchain);
+    }
+    if (!defer_old) {
+        if (!wait_and_retire(g)) return false;
+    }
+    swapchain_release_images_ex(g, !defer_old);
+    g->swapchain = VK_NULL_HANDLE;
+    g->swapchain_stale = false;
+    g->profile_depth = 0;
+    g->frame_active = false;
     VkSwapchainCreateInfoKHR create = { .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+        .flags = g->swapchain_maintenance1 ? VK_SWAPCHAIN_CREATE_DEFERRED_MEMORY_ALLOCATION_BIT_EXT : 0,
         .surface = g->surface, .minImageCount = desired, .imageFormat = chosen.format, .imageColorSpace = chosen.colorSpace,
         .imageExtent = extent, .imageArrayLayers = 1, .imageUsage = usage, .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
-        .preTransform = transform, .compositeAlpha = alpha, .presentMode = mode, .clipped = VK_TRUE };
-    if (vkCreateSwapchainKHR(g->device, &create, NULL, &g->swapchain) != VK_SUCCESS) {
-        fail(g, "swapchain creation failed"); return false;
+        .preTransform = transform, .compositeAlpha = alpha, .presentMode = mode, .clipped = VK_TRUE,
+        .oldSwapchain = old_swapchain };
+    /* SUBOPTIMAL is a success code: the swapchain is usable, the surface just does
+       not match it exactly (usually a transform the compositor has to apply). */
+    VkResult created = vkCreateSwapchainKHR(g->device, &create, NULL, &g->swapchain);
+    if (old_swapchain && !defer_old) vkDestroySwapchainKHR(g->device, old_swapchain, NULL);
+    if (created != VK_SUCCESS && created != VK_SUBOPTIMAL_KHR) {
+        if (defer_old) retire_swapchains(g, true);
+        fail(g, "swapchain creation failed (%d)", (int)created); return false;
     }
-    LOGI("swapchain %ux%u fmt=%d present=%s", extent.width, extent.height, (int)public_format,
-         mode == VK_PRESENT_MODE_MAILBOX_KHR ? "mailbox" : "fifo");
+    g->refresh_duration_ns = 0;
+    g->last_actual_present_ns = 0;
+    g->last_present_margin_ms = 0.0f;
+    if (g->display_timing_enabled) {
+        VkRefreshCycleDurationGOOGLE rcd = {0};
+        if (g->get_refresh_cycle_google(g->device, g->swapchain, &rcd) == VK_SUCCESS && rcd.refreshDuration > 0u) {
+            g->refresh_duration_ns = rcd.refreshDuration;
+        }
+    }
+    if (created == VK_SUBOPTIMAL_KHR) LOGI("swapchain created suboptimal (surface transform/extent differs)");
+    LOGI("swapchain %ux%u fmt=%d present=%s pre_rot=%d maint1=%d disp_timing=%d (%.1fHz)",
+         extent.width, extent.height, (int)public_format,
+         mode == VK_PRESENT_MODE_MAILBOX_KHR ? "mailbox" : "fifo",
+         (int)transform, g->swapchain_maintenance1 ? 1 : 0,
+         g->display_timing_enabled ? 1 : 0,
+         g->refresh_duration_ns > 0u ? (1e9 / (double)g->refresh_duration_ns) : 0.0);
     VkImage images[16]; count = 16;
     if (vkGetSwapchainImagesKHR(g->device, g->swapchain, &count, images) != VK_SUCCESS || !count || count > 16) {
         fail(g, "swapchain image query failed"); swapchain_release(g); return false;
@@ -4883,6 +5100,20 @@ bool frame_begin(Gpu *g) {
         fail(g, "frame requires an available swapchain and no active scope"); return false;
     }
     WaitStats before = g->stats.waits;
+    /* Presentation reported SUBOPTIMAL. Rebuild only when the surface actually
+       disagrees with the swapchain in a way a new swapchain can fix; a transform
+       the compositor has to apply is expected while pre-rotation is off. */
+    if (g->swapchain_stale) {
+        g->swapchain_stale = false;
+        VkSurfaceCapabilitiesKHR caps;
+        if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g->physical, g->surface, &caps) == VK_SUCCESS) {
+            bool extent_differs = caps.currentExtent.width != UINT32_MAX &&
+                (caps.currentExtent.width != g->info.width || caps.currentExtent.height != g->info.height);
+            bool transform_differs = g->pre_rotate && caps.currentTransform != g->swap_transform;
+            if ((extent_differs || transform_differs) && !swapchain_create(g)) return false;
+        }
+    }
+    retire_swapchains(g, false);
     if (g->async_frames) {
         g->frame_slot = g->next_frame_slot;
         FrameSlot *frame = &g->frames[g->frame_slot];
@@ -4891,6 +5122,13 @@ bool frame_begin(Gpu *g) {
             if (vkWaitForFences(g->device, 1, &frame->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
                 fail(g, "frame fence wait failed"); return false;
             }
+        }
+        if (frame->present_pending && frame->present_fence) {
+            ++g->stats.waits.frame_fence_calls;
+            if (vkWaitForFences(g->device, 1, &frame->present_fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+                fail(g, "present fence wait failed"); return false;
+            }
+            frame->present_pending = false;
         }
         retire_frame(g, frame); frame->submitted = false;
         g->arena_buffers[ARENA_TRANSIENT] = frame->transient;
@@ -4906,6 +5144,7 @@ bool frame_begin(Gpu *g) {
                                        VK_NULL_HANDLE, &g->swap_index);
     }
     if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) { fail(g, "swapchain image acquire failed"); return false; }
+    if (result == VK_SUBOPTIMAL_KHR) g->swapchain_stale = true;
     VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     VkSubmitInfo wait = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = 1,
                           .pWaitSemaphores = &acquire, .pWaitDstStageMask = &stage };
@@ -4927,6 +5166,10 @@ bool frame_begin(Gpu *g) {
         .present_calls = after.present_calls - before.present_calls,
     };
     g->stats.pipeline_stats_valid = g->pipeline_stats_pool != VK_NULL_HANDLE;
+    g->stats.display_timing_valid = g->display_timing_enabled && g->refresh_duration_ns > 0u;
+    g->stats.refresh_hz = g->refresh_duration_ns > 0u ? (float)(1e9 / (double)g->refresh_duration_ns) : 0.0f;
+    g->stats.present_margin_ms = g->last_present_margin_ms;
+    g->stats.present_misses = g->present_misses;
     g->profile_depth = 0; g->frame_start = mu_time_now(); g->frame_active = true;
     g->standalone_query_ready = false; g->profile_started = 0;
     if (g->async_frames) {
@@ -4994,11 +5237,40 @@ void frame_end(Gpu *g) {
         frame->submitted = true; frame->final_command = command;
         state->layout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
         state->stages = VK_PIPELINE_STAGE_2_NONE; state->access = VK_ACCESS_2_NONE;
+        display_timing_poll(g);
         VkPresentInfoKHR present = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
             .waitSemaphoreCount = 1, .pWaitSemaphores = &complete, .swapchainCount = 1,
             .pSwapchains = &g->swapchain, .pImageIndices = &g->swap_index};
+        VkSwapchainPresentFenceInfoEXT present_fence_info = {
+            .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT,
+            .swapchainCount = 1, .pFences = &frame->present_fence
+        };
+        if (g->swapchain_maintenance1 && frame->present_fence) {
+            if (vkResetFences(g->device, 1, &frame->present_fence) == VK_SUCCESS) {
+                present_fence_info.pNext = present.pNext;
+                present.pNext = &present_fence_info;
+                frame->present_pending = true;
+            }
+        }
+        VkPresentTimeGOOGLE present_time = {0};
+        VkPresentTimesInfoGOOGLE present_times_info = {
+            .sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE,
+            .swapchainCount = 1, .pTimes = &present_time
+        };
+        if (g->display_timing_enabled) {
+            uint32_t pid = ++g->present_id_seq;
+            if (!pid) pid = ++g->present_id_seq;
+            present_time.presentID = pid;
+            present_time.desiredPresentTime = 0u;
+            present_times_info.pNext = present.pNext;
+            present.pNext = &present_times_info;
+        }
         ++g->stats.waits.present_calls;
         result = vkQueuePresentKHR(g->queue, &present);
+        g->stats.display_timing_valid = g->display_timing_enabled && g->refresh_duration_ns > 0u;
+        g->stats.refresh_hz = g->refresh_duration_ns > 0u ? (float)(1e9 / (double)g->refresh_duration_ns) : 0.0f;
+        g->stats.present_margin_ms = g->last_present_margin_ms;
+        g->stats.present_misses = g->present_misses;
         g->frame_active = false; g->next_frame_slot = (g->frame_slot + 1) % FRAMES_IN_FLIGHT;
         g->stats.frame_cpu_ms = (float)((mu_time_now() - g->frame_start) * (1000.0 / mu_time_freq()));
         if (g->timestamp_pool) {
@@ -5014,7 +5286,8 @@ void frame_end(Gpu *g) {
         }
         if (g->profile_depth) { fail(g, "unclosed profile scope"); g->profile_depth = 0; }
         if (result == VK_ERROR_OUT_OF_DATE_KHR) (void)swapchain_create(g);
-        else if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) { fail(g, "presentation failed"); swapchain_release(g); }
+        else if (result == VK_SUBOPTIMAL_KHR) g->swapchain_stale = true;
+        else if (result != VK_SUCCESS) { fail(g, "presentation failed"); swapchain_release(g); }
         return;
     }
     if (result == VK_SUCCESS) {
@@ -5046,7 +5319,8 @@ void frame_end(Gpu *g) {
     }
     if (g->profile_depth) { fail(g, "unclosed profile scope"); g->profile_depth = 0; }
     if (result == VK_ERROR_OUT_OF_DATE_KHR) (void)swapchain_create(g);
-    else if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) fail(g, "presentation failed");
+    else if (result == VK_SUBOPTIMAL_KHR) g->swapchain_stale = true;
+    else if (result != VK_SUCCESS) fail(g, "presentation failed");
 }
 Format frame_format(const Gpu *g) {
     if (!g || !g->swap_count) return FMT_NONE;

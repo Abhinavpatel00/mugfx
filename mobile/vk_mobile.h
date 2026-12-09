@@ -1630,6 +1630,12 @@ typedef struct FrameStats {
     uint64_t external_tile_load_bytes;
     uint64_t external_tile_store_bytes;
 
+    // VK_GOOGLE_display_timing compositor telemetry (valid when extension is enabled and refresh > 0)
+    bool display_timing_valid;
+    float refresh_hz;
+    float present_margin_ms;
+    uint64_t present_misses;
+
     ProfileScope scopes[MAX_PROFILE_SCOPES];
     uint32_t scope_count;
 } FrameStats;

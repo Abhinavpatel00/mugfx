@@ -111,11 +111,13 @@ PUSH(FramePush,
     mu_vec4  edges; /* tap radius in pixels, depth, normal, id thresholds */
     mu_vec4  grade; /* exposure, bloom strength, saturation, vignette radius */
     mu_vec4  paper; /* grain, line wobble in pixels, seconds, bloom knee */
+    mu_vec4  dof;   /* focus_dist, dead_zone, transition, max_radius_px */
     uint32_t color_map;
     uint32_t aux_map;
     uint32_t id_map;
     uint32_t bloom_map;
     uint32_t paper_map;
+    uint32_t dof_map;
     uint32_t linear_sampler;
     uint32_t mirror_sampler;
     float    bloom_threshold;
@@ -340,12 +342,12 @@ int main(int argc, char **argv)
     mu_vec4       petal_seed[PETAL_COUNT];
 
     /* gpu objects */
-    ShaderId      vs_scene, fs_scene, vs_shadow, vs_petal, fs_petal, vs_sky, fs_sky, vs_screen, fs_prefilter, fs_down, fs_up, fs_composite, cs_paper, cs_petals;
-    Pipe          pipe_scene, pipe_shadow, pipe_petal, pipe_sky, pipe_prefilter, pipe_down, pipe_up, pipe_composite, pipe_paper, pipe_petals;
+    ShaderId      vs_scene, fs_scene, vs_shadow, vs_petal, fs_petal, vs_sky, fs_sky, vs_screen, fs_prefilter, fs_down, fs_up, fs_dof_prep, fs_dof_gather, fs_composite, cs_paper, cs_petals;
+    Pipe          pipe_scene, pipe_shadow, pipe_petal, pipe_sky, pipe_prefilter, pipe_down, pipe_up, pipe_dof_prep, pipe_dof_gather, pipe_composite, pipe_paper, pipe_petals;
     Sampler       linear, mirror, nearest;
     Image         shadow_map, paper;
     Image         targets[TARGET_COUNT]; /* by TargetId */
-    Image         bloom;                 /* one image: bloom level i is its mip i */
+    Image         bloom, dof_prep, dof_blur; /* half-res post-process targets */
     Image         scene_targets[3], scene_resolves[3], outputs[2];
     ImageSub      source;
     Upload       *upload;
@@ -661,21 +663,25 @@ int main(int argc, char **argv)
     vs_sky       = shader_load(g, &(ShaderDesc){ .path = "shaders/sky.slang", .entry = "vs_sky", .stage = STAGE_VERTEX });
     fs_sky       = shader_load(g, &(ShaderDesc){ .path = "shaders/sky.slang", .entry = "fs_sky", .stage = STAGE_FRAGMENT });
     vs_screen    = shader_load(g, &(ShaderDesc){ .path = "shaders/frame.slang", .entry = "vs_screen", .stage = STAGE_VERTEX });
-    fs_prefilter = shader_load(g, &(ShaderDesc){ .path = "shaders/frame.slang", .entry = "fs_bloom_prefilter", .stage = STAGE_FRAGMENT });
-    fs_down      = shader_load(g, &(ShaderDesc){ .path = "shaders/frame.slang", .entry = "fs_bloom_down", .stage = STAGE_FRAGMENT });
-    fs_up        = shader_load(g, &(ShaderDesc){ .path = "shaders/frame.slang", .entry = "fs_bloom_up", .stage = STAGE_FRAGMENT });
-    fs_composite = shader_load(g, &(ShaderDesc){ .path = "shaders/frame.slang", .entry = "fs_composite", .stage = STAGE_FRAGMENT });
-    cs_paper     = shader_load(g, &(ShaderDesc){ .path = "shaders/compute.slang", .entry = "cs_paper", .stage = STAGE_COMPUTE });
-    cs_petals    = shader_load(g, &(ShaderDesc){ .path = "shaders/compute.slang", .entry = "cs_petals", .stage = STAGE_COMPUTE });
+    fs_prefilter  = shader_load(g, &(ShaderDesc){ .path = "shaders/frame.slang", .entry = "fs_bloom_prefilter", .stage = STAGE_FRAGMENT });
+    fs_down       = shader_load(g, &(ShaderDesc){ .path = "shaders/frame.slang", .entry = "fs_bloom_down", .stage = STAGE_FRAGMENT });
+    fs_up         = shader_load(g, &(ShaderDesc){ .path = "shaders/frame.slang", .entry = "fs_bloom_up", .stage = STAGE_FRAGMENT });
+    fs_dof_prep   = shader_load(g, &(ShaderDesc){ .path = "shaders/frame.slang", .entry = "fs_dof_prep", .stage = STAGE_FRAGMENT });
+    fs_dof_gather = shader_load(g, &(ShaderDesc){ .path = "shaders/frame.slang", .entry = "fs_dof_gather", .stage = STAGE_FRAGMENT });
+    fs_composite  = shader_load(g, &(ShaderDesc){ .path = "shaders/frame.slang", .entry = "fs_composite", .stage = STAGE_FRAGMENT });
+    cs_paper      = shader_load(g, &(ShaderDesc){ .path = "shaders/compute.slang", .entry = "cs_paper", .stage = STAGE_COMPUTE });
+    cs_petals     = shader_load(g, &(ShaderDesc){ .path = "shaders/compute.slang", .entry = "cs_petals", .stage = STAGE_COMPUTE });
 
-    pipe_scene     = pipe_create(g, &(PipeDesc){ .name = "scene", .vertex = vs_scene, .fragment = fs_scene });
-    pipe_shadow    = pipe_create(g, &(PipeDesc){ .name = "shadow", .vertex = vs_shadow }); /* no fragment shader: depth only */
-    pipe_petal     = pipe_create(g, &(PipeDesc){ .name = "petal", .vertex = vs_petal, .fragment = fs_petal });
-    pipe_sky       = pipe_create(g, &(PipeDesc){ .name = "sky", .vertex = vs_sky, .fragment = fs_sky });
-    pipe_prefilter = pipe_create(g, &(PipeDesc){ .name = "bloom prefilter", .vertex = vs_screen, .fragment = fs_prefilter });
-    pipe_down      = pipe_create(g, &(PipeDesc){ .name = "bloom down", .vertex = vs_screen, .fragment = fs_down });
-    pipe_up        = pipe_create(g, &(PipeDesc){ .name = "bloom up", .vertex = vs_screen, .fragment = fs_up });
-    pipe_composite = pipe_create(g, &(PipeDesc){ .name = "composite", .vertex = vs_screen, .fragment = fs_composite });
+    pipe_scene      = pipe_create(g, &(PipeDesc){ .name = "scene", .vertex = vs_scene, .fragment = fs_scene });
+    pipe_shadow     = pipe_create(g, &(PipeDesc){ .name = "shadow", .vertex = vs_shadow }); /* no fragment shader: depth only */
+    pipe_petal      = pipe_create(g, &(PipeDesc){ .name = "petal", .vertex = vs_petal, .fragment = fs_petal });
+    pipe_sky        = pipe_create(g, &(PipeDesc){ .name = "sky", .vertex = vs_sky, .fragment = fs_sky });
+    pipe_prefilter  = pipe_create(g, &(PipeDesc){ .name = "bloom prefilter", .vertex = vs_screen, .fragment = fs_prefilter });
+    pipe_down       = pipe_create(g, &(PipeDesc){ .name = "bloom down", .vertex = vs_screen, .fragment = fs_down });
+    pipe_up         = pipe_create(g, &(PipeDesc){ .name = "bloom up", .vertex = vs_screen, .fragment = fs_up });
+    pipe_dof_prep   = pipe_create(g, &(PipeDesc){ .name = "dof prep", .vertex = vs_screen, .fragment = fs_dof_prep });
+    pipe_dof_gather = pipe_create(g, &(PipeDesc){ .name = "dof gather", .vertex = vs_screen, .fragment = fs_dof_gather });
+    pipe_composite  = pipe_create(g, &(PipeDesc){ .name = "composite", .vertex = vs_screen, .fragment = fs_composite });
     pipe_paper     = pipe_create(g, &(PipeDesc){ .name = "paper", .compute = cs_paper });
     pipe_petals    = pipe_create(g, &(PipeDesc){ .name = "petals", .compute = cs_petals });
 
@@ -713,8 +719,10 @@ int main(int argc, char **argv)
     /* at 1x there is nothing to resolve: the scene draws the final targets directly */
     memcpy(scene_targets, &targets[msaa > 1 ? TARGET_MS_COLOR : TARGET_COLOR], sizeof scene_targets);
     memcpy(scene_resolves, msaa > 1 ? &targets[TARGET_COLOR] : (Image[3]){ IMAGE_NIL, IMAGE_NIL, IMAGE_NIL }, sizeof scene_resolves);
-    /* bloom starts at half the frame, and of its levels it has the ones that size has */
-    bloom = image_create(g, &(ImageDesc){ .name = "bloom", .frame_shift = 1, .mips = BLOOM_LEVELS, .format = FMT_RGBA16F, .usage = IMG_ATTACH | IMG_SAMPLED });
+    /* bloom & dof start at half the frame */
+    bloom    = image_create(g, &(ImageDesc){ .name = "bloom", .frame_shift = 1, .mips = BLOOM_LEVELS, .format = FMT_RGBA16F, .usage = IMG_ATTACH | IMG_SAMPLED });
+    dof_prep = image_create(g, &(ImageDesc){ .name = "dof prep", .frame_shift = 1, .mips = 1, .format = FMT_RGBA16F, .usage = IMG_ATTACH | IMG_SAMPLED });
+    dof_blur = image_create(g, &(ImageDesc){ .name = "dof blur", .frame_shift = 1, .mips = 1, .format = FMT_RGBA16F, .usage = IMG_ATTACH | IMG_SAMPLED });
 
     /* ---- batches: sort once by the key the API hands out ----------------------- */
     /* Same pipe and state end up adjacent, and inside a state the same mesh:
@@ -876,7 +884,9 @@ int main(int argc, char **argv)
         FgImage  fg_col    = fg_import(fg, targets[TARGET_COLOR]);
         FgImage  fg_aux    = fg_import(fg, targets[TARGET_AUX]);
         FgImage  fg_ids    = fg_import(fg, targets[TARGET_IDS]);
-        FgImage  fg_bloom  = fg_import(fg, bloom);
+        FgImage  fg_bloom    = fg_import(fg, bloom);
+        FgImage  fg_dof_prep = fg_import(fg, dof_prep);
+        FgImage  fg_dof_blur = fg_import(fg, dof_blur);
         FgImage  fg_paper  = fg_import(fg, paper);
         FgImage  fg_sc[3], fg_sr[3];
         for (i = 0; i < 3; ++i) {
@@ -981,17 +991,39 @@ int main(int argc, char **argv)
             }
         }
 
-        /* -- composite: ink, bloom, tone, paper ----------------------------------- */
+        /* -- depth of field: half-res CoC pack + 16-tap Vogel-disk bokeh gather --- */
+        uint32_t half_w = MU_MAX(info.width >> 1, 1u);
+        uint32_t half_h = MU_MAX(info.height >> 1, 1u);
+        mu_vec4_make(post.texel, 1.0f / (float)half_w, 1.0f / (float)half_h, 1.0f / (float)info.width, 1.0f / (float)info.height);
+        mu_vec4_make(post.dof, distance, 5.5f, 14.0f, 7.5f * MU_MAX((float)info.height / 720.0f, 1.0f));
+        post.color_map = image_sampled_id(g, targets[TARGET_COLOR]);
+        post.aux_map   = image_sampled_id(g, targets[TARGET_AUX]);
+        FG_PASS(fg, p, .name = "dof prep", .pipe = pipe_dof_prep,
+                .width = half_w, .height = half_h,
+                .colors = { rt_write(fg_dof_prep) },
+                .images = { tex(fg_col), tex(fg_aux) }) {
+            draw_push(p, post, 3, 1);
+        }
+        post.dof_map = image_sampled_id(g, dof_prep);
+        FG_PASS(fg, p, .name = "dof gather", .pipe = pipe_dof_gather,
+                .width = half_w, .height = half_h,
+                .colors = { rt_write(fg_dof_blur) },
+                .images = { tex(fg_dof_prep) }) {
+            draw_push(p, post, 3, 1);
+        }
+
+        /* -- composite: dof, ink, bloom, tone, paper ------------------------------ */
         mu_vec4_make(post.texel, 1.0f / (float)info.width, 1.0f / (float)info.height, 1.0f / (float)info.width, 1.0f / (float)info.height);
-        mu_vec4_make(post.ink, 0.17f, 0.13f, 0.19f, ink_on ? 0.55f : 0.0f);
-        mu_vec4_make(post.edges, MU_MAX((float)info.height / 720.0f, 1.0f), 0.07f, 0.30f, 0.15f);
-        mu_vec4_make(post.grade, 1.0f, bloom_on ? 0.30f : 0.0f, 0.85f, 0.42f);
-        mu_vec4_make(post.paper, paper_on ? 0.055f : 0.0f, paper_on ? 0.28f : 0.0f, seconds, 0.5f);
+        mu_vec4_make(post.ink, 0.14f, 0.10f, 0.16f, ink_on ? 0.78f : 0.0f);
+        mu_vec4_make(post.edges, MU_MAX((float)info.height / 720.0f, 1.0f), 0.09f, 0.35f, 0.18f);
+        mu_vec4_make(post.grade, 1.05f, bloom_on ? 0.32f : 0.0f, 1.04f, 0.45f);
+        mu_vec4_make(post.paper, paper_on ? 0.035f : 0.0f, 0.0f, seconds, 0.5f);
         post.color_map = image_sampled_id(g, targets[TARGET_COLOR]);
         post.aux_map   = image_sampled_id(g, targets[TARGET_AUX]);
         post.id_map    = image_sampled_id(g, targets[TARGET_IDS]);
         post.bloom_map = image_sub_sampled_id(g, SUB(bloom));
         post.paper_map = image_sampled_id(g, paper);
+        post.dof_map   = image_sampled_id(g, dof_blur);
         outputs[0]     = frame_image(g);
         outputs[1]     = targets[TARGET_SHOT];
         output_count   = 1 + capture;
@@ -1000,7 +1032,7 @@ int main(int argc, char **argv)
                                       : fg_import_ex(fg, outputs[1], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, false);
             FG_PASS(fg, p, .name = "composite", .pipe = pipe_composite,
                     .colors = { rt_write(fg_out) },
-                    .images = { tex(fg_col), tex(fg_aux), tex(fg_ids), tex(fg_bloom), tex(fg_paper) },
+                    .images = { tex(fg_col), tex(fg_aux), tex(fg_ids), tex(fg_bloom), tex(fg_paper), tex(fg_dof_blur) },
                     .has_side_effects = true) {
                 pass_note(p, (PassNote){ .samples = 13 });
                 draw_push(p, post, 3, 1);

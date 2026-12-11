@@ -112,7 +112,7 @@ float4 vs_shadow(uint vertex_id : SV_VertexID, uint instance_id : SV_InstanceID)
  * as the value slides under it. */
 float band(float value, float threshold)
 {
-    float width = clamp(fwidth(value), 0.06, 0.20);
+    float width = clamp(fwidth(value) * 1.2, 0.015, 0.06);
     return mu_band_soft(value, threshold, width);
 }
 
@@ -213,32 +213,28 @@ SceneTargets fs_scene(SceneVaryings i, bool front : SV_IsFrontFace)
         glow = albedo * inst.surface.w * (0.85 + 0.15 * sin(time * 3.0 + inst.extra.z));
     }
 
-    /* pastel storybook grade at the material level: every albedo is pulled
-     * towards its own luminance, so no material fights the sky at full
-     * authored saturation */
+    /* Rich stylized saturation: preserve authored palette vibrancy */
     float albedo_lum = dot(albedo, float3(0.299, 0.587, 0.114));
-    albedo = lerp(float3(albedo_lum), albedo, 0.72);
+    albedo = lerp(float3(albedo_lum), albedo, 0.96);
 
     /* ---- three tones ------------------------------------------------------- */
-    /* One scalar carries both N.L and the sun's visibility, so a cast shadow
-     * and the terminator are the same edge, cut by the same band. */
     float ndl      = dot(N, L);
     float visible  = kind == KIND_GLOW ? 1.0 : sun_visibility(i.world, N);
     float light    = min(ndl + shadow_bias, visible * 2.0 - 1.0);
-    /* pigment mottling by world position: flat-shaded facets (rocks, cliff)
-     * stop reading as per-face tone cards with hard steps between them */
-    light         += mu_value_noise3(i.world * 2.2) * 0.12 + mu_value_noise3(i.world * 7.0) * 0.04;
-    float lit      = band(light, 0.06);
-    float bright   = band(light, 0.66) * 0.40;
+    float lit      = band(light, 0.05);
+    float bright   = band(light, 0.62) * 0.45;
 
-    /* shadows keep their form: cooler and darker towards the ground, with the
-     * tint pulled towards a neutral warm grey so the shadow tone stays a soft
-     * shade of the albedo instead of a saturated complementary colour */
-    float3 shadow_tint = lerp(tint, float3(0.90, 0.89, 1.00), 0.45);
-    float3 shadow_col  = albedo * shadow_tint * lerp(0.94, 1.12, N.y * 0.5 + 0.5);
-    float3 lit_col    = albedo * push.sun_color.rgb;
-    float3 color      = lerp(shadow_col, lit_col, lit);
-    color             = lerp(color, lit_col * 1.16 + push.sun_color.rgb * 0.035, bright);
+    /* Chromatic stylized shadows: keep cool atmospheric hue instead of grey */
+    float3 shadow_tint = lerp(tint, float3(0.46, 0.44, 0.68), 0.30);
+    float3 shadow_col  = albedo * shadow_tint * lerp(0.88, 1.08, N.y * 0.5 + 0.5);
+    float3 lit_col     = albedo * push.sun_color.rgb;
+    float3 color       = lerp(shadow_col, lit_col, lit);
+    color              = lerp(color, lit_col * 1.18 + push.sun_color.rgb * 0.04, bright);
+
+    /* Crisp stylized rim & cel specular */
+    float rim  = mu_rim_light(N, V, L, 2.5, 0.18) * rim_strength;
+    float spec = mu_cel_specular(N, L, V, max(inst.surface.y, 8.0), 2.0, 0.08) * spec_strength;
+    color     += push.sky_color.rgb * rim * 0.55 + push.sun_color.rgb * spec * 0.65;
 
     /* ink hatching in the shadow tone, for materials that ask for it */
     float3 anorm = abs(N);

@@ -15,6 +15,8 @@
 #include "shared.slang"
 #include "../../mu_lib/mu/shaders/post.slang"
 #include "../../mu_lib/mu/shaders/format.slang"
+#include "../../mu_lib/mu/shaders/toon.slang"
+#include "../../mu_lib/mu/shaders/dof.slang"
 
 struct FramePush
 {
@@ -23,11 +25,13 @@ struct FramePush
     float4 edges; /* x tap radius in pixels, y depth, z normal, w id thresholds        */
     float4 grade; /* x exposure, y bloom strength, z saturation, w vignette radius     */
     float4 paper; /* x grain strength, y line wobble in pixels, z time, w bloom knee   */
+    float4 dof;   /* x focus_dist, y dead_zone, z transition, w max_radius_px          */
     uint   color_map;
     uint   aux_map;
     uint   id_map;
     uint   bloom_map;
     uint   paper_map;
+    uint   dof_map;
     uint   linear_sampler;
     uint   mirror_sampler;
     float  bloom_threshold;
@@ -82,6 +86,40 @@ float4 fs_bloom_up(ScreenVaryings i) : SV_Target0
                                      tap(i.uv, float2(-1, 1)),  tap(i.uv, float2(0, 1)),  tap(i.uv, float2(1, 1))), 1.0);
 }
 
+/* ------------------------------------------------------ depth of field */
+/* Half-res CoC + Karis-weighted colour pack. */
+[shader("fragment")]
+float4 fs_dof_prep(ScreenVaryings i) : SV_Target0
+{
+    SamplerState linear = g_samplers[NonUniformResourceIndex(push.linear_sampler)];
+    Texture2D    col    = g_textures[NonUniformResourceIndex(push.color_map)];
+    Texture2D    aux    = g_textures[NonUniformResourceIndex(push.aux_map)];
+    float2       h      = push.texel.zw * 0.5;
+
+    float3 c0 = col.SampleLevel(linear, i.uv + float2(-h.x, -h.y), 0.0).rgb;
+    float3 c1 = col.SampleLevel(linear, i.uv + float2( h.x, -h.y), 0.0).rgb;
+    float3 c2 = col.SampleLevel(linear, i.uv + float2(-h.x,  h.y), 0.0).rgb;
+    float3 c3 = col.SampleLevel(linear, i.uv + float2( h.x,  h.y), 0.0).rgb;
+    float  w0 = mu_dof_karis_weight(c0);
+    float  w1 = mu_dof_karis_weight(c1);
+    float  w2 = mu_dof_karis_weight(c2);
+    float  w3 = mu_dof_karis_weight(c3);
+    float3 avg = (c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3) * mu_rcp(max(w0 + w1 + w2 + w3, MU_EPS));
+
+    float  d   = aux.SampleLevel(linear, i.uv, 0.0).w;
+    float  coc = mu_dof_coc_band(d, push.dof.x, push.dof.y, push.dof.z);
+    return float4(avg, coc);
+}
+
+/* Half-res 16-tap Vogel-disk bokeh gather. */
+[shader("fragment")]
+float4 fs_dof_gather(ScreenVaryings i) : SV_Target0
+{
+    SamplerState linear = g_samplers[NonUniformResourceIndex(push.linear_sampler)];
+    Texture2D    prep   = g_textures[NonUniformResourceIndex(push.dof_map)];
+    return mu_dof_gather16_packed(prep, linear, i.uv, push.texel.xy, push.dof.w, i.clip.xy);
+}
+
 /* --------------------------------------------------------------- ink lines */
 float ink_amount(float2 uv)
 {
@@ -89,59 +127,39 @@ float ink_amount(float2 uv)
     Texture2D    id_map  = g_textures[NonUniformResourceIndex(push.id_map)];
     SamplerState linear  = g_samplers[NonUniformResourceIndex(push.linear_sampler)];
     float2       reach   = push.texel.zw * push.edges.x;
-    /* centre and a diagonal cross: two opposite pairs */
-    float4 aux[5];
-    float4 id[5];
-    aux[0] = aux_map.SampleLevel(linear, uv, 0.0);
-    aux[1] = aux_map.SampleLevel(linear, uv + float2(-reach.x, -reach.y), 0.0);
-    aux[2] = aux_map.SampleLevel(linear, uv + float2(reach.x, reach.y), 0.0);
-    aux[3] = aux_map.SampleLevel(linear, uv + float2(-reach.x, reach.y), 0.0);
-    aux[4] = aux_map.SampleLevel(linear, uv + float2(reach.x, -reach.y), 0.0);
-    id[0]  = id_map.SampleLevel(linear, uv, 0.0);
-    id[1]  = id_map.SampleLevel(linear, uv + float2(-reach.x, -reach.y), 0.0);
-    id[2]  = id_map.SampleLevel(linear, uv + float2(reach.x, reach.y), 0.0);
-    id[3]  = id_map.SampleLevel(linear, uv + float2(-reach.x, reach.y), 0.0);
-    id[4]  = id_map.SampleLevel(linear, uv + float2(reach.x, -reach.y), 0.0);
 
-    float depth    = aux[0].w;
-    float nearest  = depth, farthest = depth;
-    float weight   = id[0].a; /* the ink weight of whoever is in front owns the line */
-    [ForceUnroll]
-    for (int k = 1; k < 5; ++k)
-    {
-        weight   = select(aux[k].w < nearest, id[k].a, weight);
-        nearest  = min(nearest, aux[k].w);
-        farthest = max(farthest, aux[k].w);
-    }
+    float4 a00 = aux_map.SampleLevel(linear, uv + float2(-reach.x, -reach.y), 0.0);
+    float4 a11 = aux_map.SampleLevel(linear, uv + float2( reach.x,  reach.y), 0.0);
+    float4 a01 = aux_map.SampleLevel(linear, uv + float2(-reach.x,  reach.y), 0.0);
+    float4 a10 = aux_map.SampleLevel(linear, uv + float2( reach.x, -reach.y), 0.0);
+    float4 ac  = aux_map.SampleLevel(linear, uv, 0.0);
 
-    /* Depth: 1/z is linear across a flat surface at any slant, so the bend of
-     * 1/z along each diagonal is zero on a plane and large on a silhouette.
-     * No slope threshold to tune, no false lines on floors seen edge-on. */
-    float bend_a = abs(1.0 / aux[1].w + 1.0 / aux[2].w - 2.0 / depth) * depth;
-    float bend_b = abs(1.0 / aux[3].w + 1.0 / aux[4].w - 2.0 / depth) * depth;
-    float gap    = smoothstep(push.edges.y, push.edges.y * 2.5, max(bend_a, bend_b));
-    /* how much of this pixel the nearer surface covers */
-    float cover  = mu_saturate((farthest - depth) / max(farthest - nearest, 1e-4));
-    float depth_line = gap * cover;
+    float4 id00 = id_map.SampleLevel(linear, uv + float2(-reach.x, -reach.y), 0.0);
+    float4 id11 = id_map.SampleLevel(linear, uv + float2( reach.x,  reach.y), 0.0);
+    float4 id01 = id_map.SampleLevel(linear, uv + float2(-reach.x,  reach.y), 0.0);
+    float4 id10 = id_map.SampleLevel(linear, uv + float2( reach.x, -reach.y), 0.0);
+    float4 idc  = id_map.SampleLevel(linear, uv, 0.0);
 
-    /* Ids: two objects that touch with no depth gap and no crease. Where there
-     * is a depth gap, the depth line's coverage already says who gets ink. */
-    float  differ  = max(length(id[1].rgb - id[2].rgb), length(id[3].rgb - id[4].rgb));
+    float depth    = ac.w;
+    float nearest  = min(depth, min(min(a00.w, a11.w), min(a01.w, a10.w)));
+    float farthest = max(depth, max(max(a00.w, a11.w), max(a01.w, a10.w)));
+    float weight   = idc.a;
+    weight = select(a00.w < depth, id00.a, weight);
+    weight = select(a11.w < depth, id11.a, weight);
+    weight = select(a01.w < depth, id01.a, weight);
+    weight = select(a10.w < depth, id10.a, weight);
 
-    /* Normals: creases. The sky has no normal and is left to the depth test.
-     * A crease with no depth bend and no id change behind it is a facet edge
-     * inside one mesh, so it only earns a faint line: silhouettes and object
-     * boundaries keep the full ink, smooth low-poly facets stop webbing. */
-    float3 n1 = aux[1].xyz, n2 = aux[2].xyz, n3 = aux[3].xyz, n4 = aux[4].xyz;
-    float  solid = step(0.5, min(min(dot(n1, n1), dot(n2, n2)), min(dot(n3, n3), dot(n4, n4))));
-    float  turn  = max(1.0 - dot(mu_safe_normalize(n1), mu_safe_normalize(n2)), 1.0 - dot(mu_safe_normalize(n3), mu_safe_normalize(n4)));
-    float  facet = lerp(0.15, 1.0, max(gap, smoothstep(push.edges.w, push.edges.w * 3.0, differ)));
-    float  normal_line = smoothstep(push.edges.z, push.edges.z * 2.5, turn) * solid * facet;
+    float depth_gap  = mu_edge_roberts_depth(a00.w, a11.w, a01.w, a10.w, depth, push.edges.y);
+    float cover      = mu_saturate((farthest - depth) / max(farthest - nearest, 1e-4));
+    float depth_line = depth_gap * lerp(0.55, 1.0, cover);
 
-    float  id_line = smoothstep(push.edges.w, push.edges.w * 3.0, differ) * lerp(1.0, cover, gap);
+    float id_line    = mu_edge_roberts_id(id00.rgb, id11.rgb, id01.rgb, id10.rgb, push.edges.w);
+    float crease_raw = mu_edge_roberts_normal(a00.xyz, a11.xyz, a01.xyz, a10.xyz, push.edges.z);
+    /* Suppress low-poly facet webbing inside a single smooth mesh */
+    float normal_line = crease_raw * lerp(0.14, 1.0, max(depth_gap, id_line));
 
-    /* distant lines thin out instead of turning the horizon black */
-    float fade = mu_saturate(1.35 - nearest * 0.012);
+    /* Distant lines thin out cleanly instead of turning the horizon muddy */
+    float fade = mu_saturate(1.40 - nearest * 0.011);
     return mu_saturate(max(max(depth_line, normal_line), id_line)) * weight * fade;
 }
 
@@ -150,29 +168,25 @@ float4 fs_composite(ScreenVaryings i) : SV_Target0
 {
     SamplerState linear = g_samplers[NonUniformResourceIndex(push.linear_sampler)];
     SamplerState mirror = g_samplers[NonUniformResourceIndex(push.mirror_sampler)];
-    /* the baked paper, one texel per two pixels, mirrored so it never seams */
-    float4 paper = g_textures[NonUniformResourceIndex(push.paper_map)].SampleLevel(mirror, i.clip.xy / 512.0, 0.0);
-    /* a hand does not draw a line where the ruler says: the detector looks
-     * through the paper's low-frequency channels, a pixel or so off */
-    float2 wobble = (paper.rg - 0.5) * push.paper.y * push.texel.zw;
-    float3 color  = g_textures[NonUniformResourceIndex(push.color_map)].SampleLevel(linear, i.uv, 0.0).rgb;
+    float4 paper  = g_textures[NonUniformResourceIndex(push.paper_map)].SampleLevel(mirror, i.clip.xy / 512.0, 0.0);
+    float3 sharp  = g_textures[NonUniformResourceIndex(push.color_map)].SampleLevel(linear, i.uv, 0.0).rgb;
+    float  depth  = g_textures[NonUniformResourceIndex(push.aux_map)].SampleLevel(linear, i.uv, 0.0).w;
+    float4 dof    = g_textures[NonUniformResourceIndex(push.dof_map)].SampleLevel(linear, i.uv, 0.0);
     float3 bloom  = g_textures[NonUniformResourceIndex(push.bloom_map)].SampleLevel(linear, i.uv, 0.0).rgb;
-    float  ink    = ink_amount(i.uv + wobble) * push.ink.a;
 
-    /* ink is tinted by what it covers, never flat black */
-    color = lerp(color, push.ink.rgb + color * 0.10, ink);
+    float  coc    = mu_dof_coc_band(depth, push.dof.x, push.dof.y, push.dof.z);
+    /* Ink lines are crisp on in-focus geometry and soften naturally with DoF */
+    float  ink    = ink_amount(i.uv) * push.ink.a * (1.0 - mu_saturate(abs(coc) * 0.75));
+
+    float3 color  = mu_dof_composite(sharp, dof, coc);
+    color = lerp(color, push.ink.rgb + color * 0.12, ink);
     color = color + bloom * push.grade.y;
 
-    /* Khronos neutral keeps authored toon colours exactly and only rolls off
-     * what is brighter than white: emissives and the sun */
     color = mu_tonemap_neutral(color * push.grade.x);
     color = mu_saturation(color, push.grade.z);
-    color = mu_vignette(color, i.uv, push.grade.w, 0.38);
-    /* paper: pigment pools in the tooth and thins along the fibres, and the
-     * blue of the wash goes first */
+    color = mu_vignette(color, i.uv, push.grade.w, 0.35);
     color *= 1.0 + ((paper.b - 0.5) + (paper.a - 0.5) * 0.35) * push.paper.x * float3(1.0, 1.04, 1.12);
 
-    /* the frame image is UNORM: this is the transfer function of record */
     color = mu_linear_to_srgb(color);
     color = mu_dither_ign(color, i.clip.xy, 1.0 / 255.0);
     return float4(color, 1.0);

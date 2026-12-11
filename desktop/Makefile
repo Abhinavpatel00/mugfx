@@ -57,7 +57,18 @@ PLATFORM_FLAGS :=
 endif
 GLFW_OBJ := $(GLFW_SRC:%=build/glfw/%.o)
 
+EXAMPLES := stylized_fantasy atmospheric_minimalism illustrative_nature painterly_fantasy geometric_diorama soft_stylized ligne_claire mushroom_diorama soft_water infinite_landscape snow_world squishy_creatures
+EXAMPLE_BINS := $(EXAMPLES:%=build/examples/%)
+
 all: toon
+
+examples: $(EXAMPLE_BINS)
+
+build/examples/%: examples/%.c examples/showcase_app.h build/platform.o build/fg.o build/vk.o build/mu.o $(GLFW_OBJ) | build/examples
+	$(CC) $(CFLAGS) $(WARN) $(INCLUDE) $< build/platform.o build/fg.o build/vk.o build/mu.o $(GLFW_OBJ) -o $@ $(LIBS)
+
+build/examples:
+	mkdir -p $@
 
 toon: build/main.o build/platform.o build/fg.o build/vk.o build/mu.o $(GLFW_OBJ)
 	$(CC) $^ -o $@ $(LIBS)
@@ -133,6 +144,6 @@ clean:
 
 FORCE:
 
-.PHONY: all run shot check clean
+.PHONY: all examples run shot check clean
 
 -include $(wildcard build/*.d build/glfw/*.d)

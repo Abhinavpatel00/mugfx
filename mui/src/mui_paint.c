@@ -930,7 +930,7 @@ static void paint_text(MuiCtx *ui, uint32_t s, const MuiRect *box,
     float inner_h = box->h - pad_t - pad_b;
     float total_h = (float)lines * line_h_px;
     float y = box->y + pad_t;
-    if (lines == 1 && inner_h > line_h_px)
+    if (inner_h > total_h)
         y += (inner_h - total_h) * 0.5f;
 
     for (uint32_t li = 0; li < lines; ++li) {
@@ -1036,6 +1036,23 @@ static void walk(MuiCtx *ui, uint32_t s, MuiRect clip, MuiColor tint,
                       mui_data(ui, s), p);
         p->image_slot = MUI_IMG_NONE;
     } else {
+        bool pressed_hit = (ui->flags[s] & MUI_FLAG_HIT) && (ui->state[s] & MUI_STATE_PRESSED);
+        if (pressed_hit) {
+            box.y += 1.5f * sc;
+            st.shadow_y *= 0.35f;
+            if (st.bg.a) {
+                st.bg.r = (uint8_t)((float)st.bg.r * 0.86f);
+                st.bg.g = (uint8_t)((float)st.bg.g * 0.86f);
+                st.bg.b = (uint8_t)((float)st.bg.b * 0.86f);
+            }
+            if (st.gradient.kind != MUI_GRAD_NONE && st.gradient.stop_count >= 2) {
+                for (uint8_t gi = 0; gi < st.gradient.stop_count && gi < MUI_MAX_GRAD_STOPS; ++gi) {
+                    st.gradient.stop_color[gi].r = (uint8_t)((float)st.gradient.stop_color[gi].r * 0.86f);
+                    st.gradient.stop_color[gi].g = (uint8_t)((float)st.gradient.stop_color[gi].g * 0.86f);
+                    st.gradient.stop_color[gi].b = (uint8_t)((float)st.gradient.stop_color[gi].b * 0.86f);
+                }
+            }
+        }
         /* soft feathered shadow */
         if (st.shadow_color.a && (st.shadow_blur > 0 || st.shadow_x || st.shadow_y)) {
             MuiRect sr = { box.x + st.shadow_x * sc, box.y + st.shadow_y * sc,

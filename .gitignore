@@ -45,3 +45,5 @@ desktop/../mu_lib/perf_test/test_alloc_stats
 desktop/../mu_lib/perf_test/test_fast_math
 desktop/../mu_lib/perf_test/test_malloc_count
 desktop/../mu_lib/perf_test/test_spatial_hash2
+__pycache__/
+*.pyc

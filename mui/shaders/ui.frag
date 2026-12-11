@@ -9,7 +9,7 @@ layout(location = 0) out vec4 out_color;
 layout(set = 0, binding = 0) uniform texture2D u_tex;
 layout(set = 1, binding = 0) uniform sampler   u_samp;
 
-layout(set = 4, binding = 0) uniform UiUniforms {
+layout(set = 3, binding = 1) uniform UiUniforms {
     mat4  pre_rot;
     vec2  inv_vp;
     float srgb;

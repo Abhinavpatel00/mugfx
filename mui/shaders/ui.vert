@@ -4,7 +4,7 @@ layout(location = 0) in vec2 in_pos;
 layout(location = 1) in vec2 in_uv;
 layout(location = 2) in vec4 in_color;   // premultiplied UNORM8x4
 
-layout(set = 4, binding = 0) uniform UiUniforms {
+layout(set = 3, binding = 1) uniform UiUniforms {
     mat4  pre_rot;
     vec2  inv_vp;    // (2.0 / logical_w, 2.0 / logical_h)
     float srgb;      // 1.0 if target attachment is *_SRGB

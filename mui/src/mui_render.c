@@ -181,30 +181,95 @@ static void ensure_blur_targets(MuiRenderState *r, Gpu *gpu, uint32_t lw, uint32
     r->blur_h = bh0;
 }
 
-static void blur_quad_pass(Gpu *gpu, MuiRenderState *r, Image dst_img,
+static VkImageLayout layout_of(Gpu *gpu, Image img) {
+    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    gpu_image_sync_state(gpu, img, 0, &layout, NULL, NULL, NULL);
+    return layout;
+}
+
+static void mark_sampled(Gpu *gpu, Image img) {
+    gpu_mark_image_layout(gpu, img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                          stage_to_vk2(STAGE_FRAGMENT),
+                          VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+}
+
+static void mark_color(Gpu *gpu, Image img) {
+    gpu_mark_image_layout(gpu, img, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                          VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                          VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+}
+
+/* Make a texture visible to the fragment shader. The image state tracker is
+ * authoritative here because mui owns the upload and blur transitions; direct
+ * explicit passes do not update it on our behalf. */
+static void add_sample_barrier(Gpu *gpu, GpuGraphicsPass *gp, Image img) {
+    if (!HANDLE_VALID(img) || gp->img_barrier_count >= MAX_IMAGE_USES) return;
+    VkImageLayout old = layout_of(gpu, img);
+    if (old == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) return;
+
+    VkPipelineStageFlags2 src_stage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    VkAccessFlags2 src_access = 0;
+    if (old == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
+        src_stage = VK_PIPELINE_STAGE_2_COPY_BIT;
+        src_access = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    } else if (old == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
+        src_stage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+        src_access = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+    }
+
+    gp->img_barriers[gp->img_barrier_count++] = gpu_img_barrier(
+        img, old, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        src_stage, src_access,
+        stage_to_vk2(STAGE_FRAGMENT), VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    mark_sampled(gpu, img);
+}
+
+static void blur_quad_pass(Gpu *gpu, GpuCmd *cmd, MuiRenderState *r, Image dst_img,
                            uint32_t dw, uint32_t dh, Image src_img,
                            Range r_ubo, Range r_pos, Range r_attr, Range r_idx,
                            float step_u, float step_v) {
-    PassDesc pd = {
-        .name        = "mui_blur",
-        .kind        = PASS_GRAPHICS,
-        .pipe        = r->pipe_offscreen,
-        .state       = ui_state(BLEND_OPAQUE),
-        .width       = dw,
-        .height      = dh,
-        .color_count = 1,
-        .colors      = { attach_clear(dst_img, 0.0f, 0.0f, 0.0f, 1.0f) },
-        .buffer_count = 4,
-        .buffers     = {
-            use_uniform_read(r_ubo, STAGE_VERTEX | STAGE_FRAGMENT),
-            use_vertex_input(r_pos),
-            use_vertex_input(r_attr),
-            use_index_read(r_idx),
-        },
-        .image_count = 1,
-        .images      = { use_image(SUB(src_img), ACC_READ, IMAGE_SAMPLED, STAGE_FRAGMENT) },
+    VkImageLayout dst_old = layout_of(gpu, dst_img);
+    GpuRenderPassAttach dst = {
+        .image = SUB(dst_img),
+        .load = LOAD_CLEAR,
+        .store = STORE_KEEP,
+        .initial_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        .final_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        .clear = { 0.0f, 0.0f, 0.0f, 1.0f },
     };
-    Pass *p = begin_pass(gpu, &pd);
+    GpuGraphicsPass gp = {
+        .name         = "mui_blur",
+        .pipe         = r->pipe_offscreen,
+        .state        = ui_state(BLEND_OPAQUE),
+        .width        = dw,
+        .height       = dh,
+        .color_count  = 1,
+        .colors       = { dst },
+        .buf_barriers = {
+            gpu_buf_barrier(r->vb,
+                VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_WRITE_BIT,
+                stage_to_vk2(STAGE_VERTEX_INPUT | STAGE_VERTEX | STAGE_FRAGMENT),
+                VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT |
+                VK_ACCESS_2_UNIFORM_READ_BIT),
+        },
+        .buf_barrier_count = 1,
+    };
+    if (dst_old == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+        gp.img_barriers[gp.img_barrier_count++] = gpu_img_barrier(
+            dst_img, dst_old, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+    } else {
+        gp.img_barriers[gp.img_barrier_count++] = gpu_img_barrier(
+            dst_img, dst_old, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0,
+            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+    }
+    add_sample_barrier(gpu, &gp, src_img);
+
+    Pass *p = gpu_pass_graphics(cmd, &gp);
     if (!p) return;
     bind_uniform_buffer(p, r_ubo);
     bind_vertex_buffers(p, r_pos, r_attr);
@@ -218,7 +283,8 @@ static void blur_quad_pass(Gpu *gpu, MuiRenderState *r, Image dst_img,
         .params     = { 3.0f, 0.0f, step_u, step_v },
     };
     draw_indexed(p, BYTE_SPAN(pc), 6, 1, 0, 0);
-    end_pass(p);
+    pass_end(p);
+    mark_color(gpu, dst_img);
 }
 
 static void sync_textures(MuiCtx *ui, Gpu *gpu) {
@@ -261,24 +327,24 @@ static void sync_textures(MuiCtx *ui, Gpu *gpu) {
     }
 
     if (need_upload) {
-        Upload *up = begin_upload(gpu);
+        Upload *up = upload_begin(gpu);
         if (!up) die_gpu(gpu, "begin_upload failed");
         for (uint32_t i = 0; i < r->page_count; ++i) {
             MuiAtlasPage *pg = &r->pages[i];
             if (!pg->dirty) continue;
             uint64_t bytes = (uint64_t)pg->size * pg->size * pg->channels;
-            upload_image(up, SUB(pg->img), pg->cpu, bytes);
+            upload_image(up, SUB(pg->img), (DataSpan){ pg->cpu, (uint32_t)bytes });
             pg->dirty = 0;
         }
         for (uint32_t i = 1; i < ic->cap; ++i) {
             MuiImageSlot *is = &ic->slots[i];
             if (!(is->gen & 1) || !is->staging) continue;
             uint64_t bytes = (uint64_t)is->w * is->h * 4u;
-            upload_image(up, SUB(is->gpu), is->staging, bytes);
+            upload_image(up, SUB(is->gpu), (DataSpan){ is->staging, (uint32_t)bytes });
             free(is->staging);
             is->staging = NULL;
         }
-        end_upload(up);
+        upload_end(gpu, up);
     }
 
     ui->stats.atlas_pages = r->page_count;
@@ -356,12 +422,23 @@ static bool transform_scissor(MuiRect logical, SurfaceTransform xf,
     return true;
 }
 
-static bool image_in_list(const ImageUse *uses, uint32_t n, Image img) {
+static bool image_in_list(const Image *imgs, uint32_t n, Image img) {
     for (uint32_t i = 0; i < n; ++i)
-        if (uses[i].image.image.index == img.index &&
-            uses[i].image.image.gen == img.gen)
+        if (imgs[i].index == img.index && imgs[i].gen == img.gen)
             return true;
     return false;
+}
+
+static GpuRenderPassAttach present_attach(Image target, bool keep,
+                                          float r, float g, float b, float a) {
+    return (GpuRenderPassAttach){
+        .image = SUB(target),
+        .load = keep ? LOAD_KEEP : LOAD_CLEAR,
+        .store = STORE_KEEP,
+        .initial_layout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+        .final_layout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+        .clear = { r, g, b, a },
+    };
 }
 
 void mui_render_pass(MuiCtx *ui, Gpu *gpu) {
@@ -397,6 +474,9 @@ void mui_render_pass(MuiCtx *ui, Gpu *gpu) {
      * on top. */
     bool keep = ui->cfg.render_damage == MUI_RENDER_KEEP;
 
+    GpuCmd *cmd = gpu_cmd_begin(gpu);
+    if (!cmd) return;
+
     const MuiPaintList *list = &r->list;
     ui->stats.draw_calls = 0;
     ui->stats.draw_runs  = list->run_count;
@@ -404,19 +484,18 @@ void mui_render_pass(MuiCtx *ui, Gpu *gpu) {
 
     /* Empty UI: still clear the swapchain target cleanly. */
     if (!list->run_count || !list->vert_count || !list->idx_count) {
-        PassDesc pd = {
+        GpuGraphicsPass pd = {
             .name        = "mui_ui_clear",
-            .kind        = PASS_GRAPHICS,
             .pipe        = r->pipe_main,
             .state       = ui_state(BLEND_PREMUL),
             .width       = fb_w,
             .height      = fb_h,
             .color_count = 1,
-            .colors      = { keep ? attach_keep(target)
-                                 : attach_clear(target, cr, cg, cb, ca) },
+            .colors      = { present_attach(target, keep, cr, cg, cb, ca) },
         };
-        Pass *p = begin_pass(gpu, &pd);
-        if (p) end_pass(p);
+        Pass *p = gpu_pass_graphics(cmd, &pd);
+        if (p) pass_end(p);
+        (void)gpu_cmd_end_and_submit(gpu, cmd);
         r->frame_slot = (r->frame_slot + 1u) % FRAMES_IN_FLIGHT;
         return;
     }
@@ -523,44 +602,56 @@ void mui_render_pass(MuiCtx *ui, Gpu *gpu) {
         uint32_t bg_cursor = 0;
         uint32_t bg_pass = 0;
         while (bg_cursor < list->blur_run) {
-            PassDesc bpd = {
-                .name        = "mui_blur_bg",
-                .kind        = PASS_GRAPHICS,
-                .pipe        = r->pipe_offscreen,
-                .state       = st_premul,
-                .width       = bw0,
-                .height      = bh0,
-                .color_count = 1,
-                .colors      = {
-                    (Attach){
-                        .image = SUB(r->blur_img[0]),
-                        .load  = (bg_pass == 0) ? CLEAR : LOAD,
-                        .store = STORE,
-                        .clear = { obg_r, obg_g, obg_b, 1.0f },
-                    },
-                },
-                .buffer_count = 4,
-                .buffers = {
-                    use_uniform_read(r_ubo_half, STAGE_VERTEX | STAGE_FRAGMENT),
-                    use_vertex_input(r_pos),
-                    use_vertex_input(r_attr),
-                    use_index_read(r_idx),
-                },
+            GpuRenderPassAttach bg_att = {
+                .image = SUB(r->blur_img[0]),
+                .load = bg_pass == 0 ? LOAD_CLEAR : LOAD_KEEP,
+                .store = STORE_KEEP,
+                .initial_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                .final_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                .clear = { obg_r, obg_g, obg_b, 1.0f },
             };
-            bpd.images[bpd.image_count++] =
-                use_image(SUB(r->white_img), ACC_READ, IMAGE_SAMPLED, STAGE_FRAGMENT);
+            GpuGraphicsPass bpd = {
+                .name         = "mui_blur_bg",
+                .pipe         = r->pipe_offscreen,
+                .state        = st_premul,
+                .width        = bw0,
+                .height       = bh0,
+                .color_count  = 1,
+                .colors       = { bg_att },
+                .buf_barriers = {
+                    gpu_buf_barrier(r->vb,
+                        VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_WRITE_BIT,
+                        stage_to_vk2(STAGE_VERTEX_INPUT | STAGE_VERTEX | STAGE_FRAGMENT),
+                        VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT |
+                        VK_ACCESS_2_UNIFORM_READ_BIT),
+                },
+                .buf_barrier_count = 1,
+            };
+            if (bg_pass == 0 && layout_of(gpu, r->blur_img[0]) != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
+                bpd.img_barriers[bpd.img_barrier_count++] = gpu_img_barrier(
+                    r->blur_img[0], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+            }
+            add_sample_barrier(gpu, &bpd, r->white_img);
+
+            Image used[MAX_IMAGE_USES];
+            uint32_t used_count = 0;
+            used[used_count++] = r->white_img;
             uint32_t bg_end = bg_cursor;
             while (bg_end < list->blur_run) {
                 float dummy_mode;
                 Image img = resolve_run_image(ui, list->runs[bg_end].image_slot, &dummy_mode);
-                if (!image_in_list(bpd.images, bpd.image_count, img)) {
-                    if (bpd.image_count >= MAX_IMAGE_USES) break;
-                    bpd.images[bpd.image_count++] =
-                        use_image(SUB(img), ACC_READ, IMAGE_SAMPLED, STAGE_FRAGMENT);
+                if (!image_in_list(used, used_count, img)) {
+                    if (used_count >= MAX_IMAGE_USES ||
+                        bpd.img_barrier_count >= MAX_IMAGE_USES) break;
+                    used[used_count++] = img;
+                    add_sample_barrier(gpu, &bpd, img);
                 }
                 bg_end++;
             }
-            Pass *bp = begin_pass(gpu, &bpd);
+            Pass *bp = gpu_pass_graphics(cmd, &bpd);
             if (!bp) break;
             bind_uniform_buffer(bp, r_ubo_half);
             bind_vertex_buffers(bp, r_pos, r_attr);
@@ -602,7 +693,8 @@ void mui_render_pass(MuiCtx *ui, Gpu *gpu) {
                 };
                 draw_indexed(bp, BYTE_SPAN(pc), run->index_count, 1, run->first_index, 0);
             }
-            end_pass(bp);
+            pass_end(bp);
+            mark_color(gpu, r->blur_img[0]);
             bg_cursor = bg_end;
             bg_pass++;
         }
@@ -610,13 +702,13 @@ void mui_render_pass(MuiCtx *ui, Gpu *gpu) {
         /* 2) Dual-Kawase downsample + upsample tent filter chain */
         float rscale = list->blur_dp >= 12.0f ? 1.0f : (list->blur_dp / 12.0f);
         if (rscale < 0.35f) rscale = 0.35f;
-        blur_quad_pass(gpu, r, r->blur_img[1], bw1, bh1, r->blur_img[0],
+        blur_quad_pass(gpu, cmd, r, r->blur_img[1], bw1, bh1, r->blur_img[0],
                        r_ubo_unit, r_qpos_u, r_qattr_u, r_qidx,
                        (1.0f * rscale) / (float)bw0, (1.0f * rscale) / (float)bh0);
-        blur_quad_pass(gpu, r, r->blur_img[2], bw2, bh2, r->blur_img[1],
+        blur_quad_pass(gpu, cmd, r, r->blur_img[2], bw2, bh2, r->blur_img[1],
                        r_ubo_unit, r_qpos_u, r_qattr_u, r_qidx,
                        (1.5f * rscale) / (float)bw1, (1.5f * rscale) / (float)bh1);
-        blur_quad_pass(gpu, r, r->blur_img[1], bw1, bh1, r->blur_img[2],
+        blur_quad_pass(gpu, cmd, r, r->blur_img[1], bw1, bh1, r->blur_img[2],
                        r_ubo_unit, r_qpos_u, r_qattr_u, r_qidx,
                        (1.5f * rscale) / (float)bw2, (1.5f * rscale) / (float)bh2);
     }
@@ -625,49 +717,39 @@ void mui_render_pass(MuiCtx *ui, Gpu *gpu) {
     uint32_t pass_idx = 0;
     bool blur_composited = false;
     while (run_cursor < list->run_count || (do_blur && !blur_composited)) {
-        PassDesc pd = {
-            .name        = "mui_ui",
-            .kind        = PASS_GRAPHICS,
-            .pipe        = r->pipe_main,
-            .state       = st_premul,
-            .width       = fb_w,
-            .height      = fb_h,
-            .color_count = 1,
-            .colors      = {
-                (pass_idx == 0 && keep)
-                    ? attach_keep(target)
-                    : (Attach){
-                          .image = SUB(target),
-                          .load  = (pass_idx == 0) ? CLEAR : LOAD,
-                          .store = STORE,
-                          .clear = { cr, cg, cb, ca },
-                      },
+        GpuGraphicsPass pd = {
+            .name         = "mui_ui",
+            .pipe         = r->pipe_main,
+            .state        = st_premul,
+            .width        = fb_w,
+            .height       = fb_h,
+            .color_count  = 1,
+            .colors       = {
+                present_attach(target, keep || pass_idx != 0, cr, cg, cb, ca),
             },
-            .buffer_count = 4,
-            .buffers = {
-                use_uniform_read(r_ubo, STAGE_VERTEX | STAGE_FRAGMENT),
-                use_vertex_input(r_pos),
-                use_vertex_input(r_attr),
-                use_index_read(r_idx),
+            .buf_barriers = {
+                gpu_buf_barrier(r->vb,
+                    VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_WRITE_BIT,
+                    stage_to_vk2(STAGE_VERTEX_INPUT | STAGE_VERTEX | STAGE_FRAGMENT),
+                    VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT |
+                    VK_ACCESS_2_UNIFORM_READ_BIT),
             },
+            .buf_barrier_count = 1,
         };
 
         /* Always declare white_img first (+ composite blur texture when active). */
-        pd.images[pd.image_count++] =
-            use_image(SUB(r->white_img), ACC_READ, IMAGE_SAMPLED, STAGE_FRAGMENT);
+        Image used[MAX_IMAGE_USES];
+        uint32_t used_count = 0;
+        used[used_count++] = r->white_img;
+        add_sample_barrier(gpu, &pd, r->white_img);
         if (do_blur && !blur_composited) {
-            pd.images[pd.image_count++] =
-                use_image(SUB(r->blur_img[1]), ACC_READ, IMAGE_SAMPLED, STAGE_FRAGMENT);
+            used[used_count++] = r->blur_img[1];
+            add_sample_barrier(gpu, &pd, r->blur_img[1]);
         }
 
         uint32_t chunk_end = run_cursor;
         bool composite_in_chunk = (do_blur && !blur_composited &&
                                    (full_blur || run_cursor <= list->blur_run));
-        if (composite_in_chunk) {
-            pd.buffers[pd.buffer_count++] = use_vertex_input(r_qpos_c);
-            pd.buffers[pd.buffer_count++] = use_vertex_input(r_qattr_c);
-            pd.buffers[pd.buffer_count++] = use_index_read(r_qidx);
-        }
         uint32_t limit = composite_in_chunk && !full_blur && run_cursor < list->blur_run
                              ? list->blur_run
                              : list->run_count;
@@ -675,15 +757,18 @@ void mui_render_pass(MuiCtx *ui, Gpu *gpu) {
             float dummy_mode;
             Image img = resolve_run_image(ui, list->runs[chunk_end].image_slot,
                                           &dummy_mode);
-            if (!image_in_list(pd.images, pd.image_count, img)) {
-                if (pd.image_count >= MAX_IMAGE_USES) break;
-                pd.images[pd.image_count++] =
-                    use_image(SUB(img), ACC_READ, IMAGE_SAMPLED, STAGE_FRAGMENT);
+            if (!image_in_list(used, used_count, img)) {
+                if (used_count >= MAX_IMAGE_USES ||
+                    pd.img_barrier_count >= MAX_IMAGE_USES) break;
+                used[used_count++] = img;
+                add_sample_barrier(gpu, &pd, img);
             }
             chunk_end++;
         }
 
-        Pass *p = begin_pass(gpu, &pd);
+        /* The composite quad reuses the geometry stream and index range; the
+         * single buffer barrier above covers those reads too. */
+        Pass *p = gpu_pass_graphics(cmd, &pd);
         if (!p) break;
 
         bind_uniform_buffer(p, r_ubo);
@@ -792,11 +877,12 @@ void mui_render_pass(MuiCtx *ui, Gpu *gpu) {
             blur_composited = true;
         }
 
-        end_pass(p);
+        pass_end(p);
         run_cursor = chunk_end;
         pass_idx++;
     }
 
+    (void)gpu_cmd_end_and_submit(gpu, cmd);
     r->frame_slot = (r->frame_slot + 1u) % FRAMES_IN_FLIGHT;
 }
 

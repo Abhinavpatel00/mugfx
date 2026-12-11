@@ -124,15 +124,20 @@ float ink_amount(float2 uv)
     float cover  = mu_saturate((farthest - depth) / max(farthest - nearest, 1e-4));
     float depth_line = gap * cover;
 
-    /* Normals: creases. The sky has no normal and is left to the depth test. */
-    float3 n1 = aux[1].xyz, n2 = aux[2].xyz, n3 = aux[3].xyz, n4 = aux[4].xyz;
-    float  solid = step(0.5, min(min(dot(n1, n1), dot(n2, n2)), min(dot(n3, n3), dot(n4, n4))));
-    float  turn  = max(1.0 - dot(mu_safe_normalize(n1), mu_safe_normalize(n2)), 1.0 - dot(mu_safe_normalize(n3), mu_safe_normalize(n4)));
-    float  normal_line = smoothstep(push.edges.z, push.edges.z * 2.5, turn) * solid;
-
     /* Ids: two objects that touch with no depth gap and no crease. Where there
      * is a depth gap, the depth line's coverage already says who gets ink. */
     float  differ  = max(length(id[1].rgb - id[2].rgb), length(id[3].rgb - id[4].rgb));
+
+    /* Normals: creases. The sky has no normal and is left to the depth test.
+     * A crease with no depth bend and no id change behind it is a facet edge
+     * inside one mesh, so it only earns a faint line: silhouettes and object
+     * boundaries keep the full ink, smooth low-poly facets stop webbing. */
+    float3 n1 = aux[1].xyz, n2 = aux[2].xyz, n3 = aux[3].xyz, n4 = aux[4].xyz;
+    float  solid = step(0.5, min(min(dot(n1, n1), dot(n2, n2)), min(dot(n3, n3), dot(n4, n4))));
+    float  turn  = max(1.0 - dot(mu_safe_normalize(n1), mu_safe_normalize(n2)), 1.0 - dot(mu_safe_normalize(n3), mu_safe_normalize(n4)));
+    float  facet = lerp(0.15, 1.0, max(gap, smoothstep(push.edges.w, push.edges.w * 3.0, differ)));
+    float  normal_line = smoothstep(push.edges.z, push.edges.z * 2.5, turn) * solid * facet;
+
     float  id_line = smoothstep(push.edges.w, push.edges.w * 3.0, differ) * lerp(1.0, cover, gap);
 
     /* distant lines thin out instead of turning the horizon black */
@@ -162,7 +167,7 @@ float4 fs_composite(ScreenVaryings i) : SV_Target0
      * what is brighter than white: emissives and the sun */
     color = mu_tonemap_neutral(color * push.grade.x);
     color = mu_saturation(color, push.grade.z);
-    color = mu_vignette(color, i.uv, push.grade.w, 0.55);
+    color = mu_vignette(color, i.uv, push.grade.w, 0.38);
     /* paper: pigment pools in the tooth and thins along the fibres, and the
      * blue of the wash goes first */
     color *= 1.0 + ((paper.b - 0.5) + (paper.a - 0.5) * 0.35) * push.paper.x * float3(1.0, 1.04, 1.12);

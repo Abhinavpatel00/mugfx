@@ -106,12 +106,14 @@ float4 vs_shadow(uint vertex_id : SV_VertexID, uint instance_id : SV_InstanceID)
 }
 
 /* ------------------------------------------------------------------ light */
-/* A band edge exactly one pixel wide: the threshold is smoothed over the
- * screen-space change of the value it cuts. */
+/* A soft band edge: the threshold is smoothed over the screen-space change
+ * of the value it cuts, with a floor well above one pixel, so the terminator
+ * and every other tone edge is a wide gradient that cannot sparkle or shimmer
+ * as the value slides under it. */
 float band(float value, float threshold)
 {
-    float width = clamp(fwidth(value), 0.002, 0.12);
-    return smoothstep(threshold - width, threshold + width, value);
+    float width = clamp(fwidth(value), 0.06, 0.20);
+    return mu_band_soft(value, threshold, width);
 }
 
 /* 16-tap box PCF in four gathers, the layout of mu_pcf_gather_box, written
@@ -135,11 +137,14 @@ float sun_visibility(float3 world, float3 normal)
     return lerp(1.0, (lit.x + lit.y + lit.z + lit.w) * (1.0 / 16.0), mu_shadow_in_bounds(uv, clip.z));
 }
 
-/* Anti-aliased screen-space hatch: one family of diagonal ink lines. */
-float hatch_lines(float2 pixel, float period, float thickness)
+/* Anti-aliased hatch: one family of diagonal ink lines, anchored in world
+ * space on the plane the surface faces most, so the lines stay printed on the
+ * surface instead of swimming through it while objects move under a fixed
+ * screen pattern. `period` is in world units. */
+float hatch_lines(float2 plane, float period, float thickness)
 {
-    float v = abs(frac(dot(pixel, float2(0.70710678, 0.70710678)) / period) - 0.5) * 2.0; /* 0 on a line centre */
-    float w = 1.5 / period;                                                               /* one pixel, in v units */
+    float v = abs(frac(dot(plane, float2(0.70710678, 0.70710678)) / period) - 0.5) * 2.0; /* 0 on a line centre */
+    float w = clamp(fwidth(v) * 1.5, 0.02, 0.25);                                         /* about a pixel, in v units */
     return 1.0 - smoothstep(thickness - w, thickness + w, v);
 }
 
@@ -171,9 +176,9 @@ SceneTargets fs_scene(SceneVaryings i, bool front : SV_IsFrontFace)
         float3 green  = lerp(albedo, albedo * float3(1.22, 1.14, 0.62), patch * 0.55);
         float  layer  = i.world.y * 1.6 + mu_value_noise2(i.world.xz * 0.8 + i.world.y) * 0.9;
         float  strata = band(abs(frac(layer) - 0.5) * 2.0, 0.55);
-        float3 rock   = inst.shade.rgb * lerp(0.78, 1.0, strata);
+        float3 rock   = inst.shade.rgb * lerp(0.93, 1.02, strata);
         /* the island narrows to a darker root */
-        rock   = lerp(rock * float3(0.62, 0.55, 0.70), rock, mu_saturate(i.local.y * 0.22 + 1.05));
+        rock   = lerp(rock * float3(0.80, 0.74, 0.86), rock, mu_saturate(i.local.y * 0.22 + 1.05));
         albedo = lerp(rock, green, grass);
         tint   = lerp(float3(0.50, 0.42, 0.62), float3(0.42, 0.56, 0.62), grass);
     }
@@ -188,7 +193,7 @@ SceneTargets fs_scene(SceneVaryings i, bool front : SV_IsFrontFace)
         float  shore  = band(radius + mu_value_noise2(i.world.xz * 2.3 + time * 0.2) * 0.07, 0.86);
         float  ripple = band(sin(radius * 16.0 - time * 1.4) * 0.5 + 0.5, 0.93) * band(radius, 0.35);
         albedo = lerp(albedo * float3(0.62, 0.80, 1.02), albedo, band(radius, 0.42));
-        albedo = lerp(albedo, float3(0.96, 1.0, 1.0), mu_saturate(foam * 0.55 + shore + ripple * 0.5));
+        albedo = lerp(albedo, float3(0.96, 1.0, 1.0), mu_saturate(foam * 0.10 + shore * 0.55 + ripple * 0.25));
         N      = normalize(N + float3(cells.x - 0.5, 0.0, cells.y - 0.5) * 0.08);
         spec_strength *= 1.0 - shore;
     }
@@ -208,34 +213,50 @@ SceneTargets fs_scene(SceneVaryings i, bool front : SV_IsFrontFace)
         glow = albedo * inst.surface.w * (0.85 + 0.15 * sin(time * 3.0 + inst.extra.z));
     }
 
+    /* pastel storybook grade at the material level: every albedo is pulled
+     * towards its own luminance, so no material fights the sky at full
+     * authored saturation */
+    float albedo_lum = dot(albedo, float3(0.299, 0.587, 0.114));
+    albedo = lerp(float3(albedo_lum), albedo, 0.72);
+
     /* ---- three tones ------------------------------------------------------- */
     /* One scalar carries both N.L and the sun's visibility, so a cast shadow
      * and the terminator are the same edge, cut by the same band. */
     float ndl      = dot(N, L);
     float visible  = kind == KIND_GLOW ? 1.0 : sun_visibility(i.world, N);
     float light    = min(ndl + shadow_bias, visible * 2.0 - 1.0);
+    /* pigment mottling by world position: flat-shaded facets (rocks, cliff)
+     * stop reading as per-face tone cards with hard steps between them */
+    light         += mu_value_noise3(i.world * 2.2) * 0.12 + mu_value_noise3(i.world * 7.0) * 0.04;
     float lit      = band(light, 0.06);
-    float bright   = band(light, 0.66) * 0.55;
+    float bright   = band(light, 0.66) * 0.40;
 
-    /* shadows keep their form: cooler and darker towards the ground */
-    float3 shadow_col = albedo * tint * lerp(0.82, 1.08, N.y * 0.5 + 0.5);
+    /* shadows keep their form: cooler and darker towards the ground, with the
+     * tint pulled towards a neutral warm grey so the shadow tone stays a soft
+     * shade of the albedo instead of a saturated complementary colour */
+    float3 shadow_tint = lerp(tint, float3(0.90, 0.89, 1.00), 0.45);
+    float3 shadow_col  = albedo * shadow_tint * lerp(0.94, 1.12, N.y * 0.5 + 0.5);
     float3 lit_col    = albedo * push.sun_color.rgb;
     float3 color      = lerp(shadow_col, lit_col, lit);
     color             = lerp(color, lit_col * 1.16 + push.sun_color.rgb * 0.035, bright);
 
     /* ink hatching in the shadow tone, for materials that ask for it */
-    float hatch = hatch_lines(i.clip.xy, 5.0, 0.30) * (1.0 - lit) * inst.shade.a * push.sky_color.w;
-    color      *= 1.0 - hatch * 0.24;
+    float3 anorm = abs(N);
+    float2 hplane = i.world.xz;
+    if (anorm.x >= anorm.y && anorm.x >= anorm.z) hplane = i.world.zy;
+    else if (anorm.z > anorm.y)                  hplane = i.world.xy;
+    float hatch = hatch_lines(hplane, 0.22, 0.30) * (1.0 - lit) * inst.shade.a * push.sky_color.w;
+    color      *= 1.0 - hatch * 0.09;
 
-    /* hard highlight: a banded Blinn lobe, only where the sun reaches */
+    /* soft highlight: a banded Blinn lobe, only where the sun reaches */
     float3 H    = normalize(L + V);
     float  lobe = mu_pow(mu_saturate(dot(N, H)), max(inst.surface.y, 1.0));
-    color      += push.sun_color.rgb * band(lobe, 0.5) * spec_strength * lit;
+    color      += push.sun_color.rgb * band(lobe, 0.5) * spec_strength * lit * 0.45;
 
     /* sun rim on the lit side, sky rim on the dark side: both are banded */
     float fresnel = 1.0 - mu_saturate(dot(N, V));
-    color += push.sun_color.rgb * albedo * band(mu_rim_light(N, V, L, 5.0, 0.22), 0.5) * rim_strength * 0.55;
-    color += push.sky_color.rgb * albedo * band(mu_pow4(fresnel), 0.42) * (1.0 - lit) * 0.38;
+    color += push.sun_color.rgb * albedo * band(mu_rim_light(N, V, L, 5.0, 0.22), 0.5) * rim_strength * 0.35;
+    color += push.sky_color.rgb * albedo * band(mu_pow4(fresnel), 0.42) * (1.0 - lit) * 0.22;
 
     color = lerp(color, glow, kind == KIND_GLOW ? 1.0 : 0.0);
 

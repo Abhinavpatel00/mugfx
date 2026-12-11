@@ -63,7 +63,7 @@ enum {
     SHADOW_SIZE  = 2048,
     PAPER_SIZE   = 256,
     BLOOM_LEVELS = 4,
-    PETAL_COUNT  = 448,
+    PETAL_COUNT  = 288,
     MAX_OBJECTS  = 512,
     MAX_BATCHES  = 64
 };
@@ -182,7 +182,7 @@ typedef struct Material {
 
 static const Material MATERIALS[MAT_COUNT] = {
     [MAT_GRASS]       = { SRGB(0x8fd15f), SRGB(0xc79c6e), .ink = 1.0f, .kind = KIND_TERRAIN, .casts = 1 },
-    [MAT_STONE]       = { SRGB(0xeee3cc), SRGB(0xb0a8d6), .hatch = 0.7f, .ink = 1.0f, .casts = 1 },
+    [MAT_STONE]       = { SRGB(0xeee3cc), SRGB(0xc3bcd2), .hatch = 0.5f, .ink = 1.0f, .casts = 1 },
     [MAT_GOLD]        = { SRGB(0xf9bc3c), SRGB(0xc9958f), .specular = 1.0f, .shininess = 42.0f, .rim = 1.0f, .ink = 1.0f, .casts = 1 },
     [MAT_BRASS]       = { SRGB(0xee9a3a), SRGB(0xc08a92), .specular = 0.8f, .shininess = 30.0f, .rim = 0.8f, .ink = 0.75f, .casts = 1 },
     [MAT_BARK]        = { SRGB(0x9a6748), SRGB(0xa99cc9), .hatch = 0.8f, .ink = 1.0f, .casts = 1 },
@@ -190,7 +190,7 @@ static const Material MATERIALS[MAT_COUNT] = {
     [MAT_LEAF_DEEP]   = { SRGB(0x3f9a63), SRGB(0x90b0cc), .rim = 0.5f, .ink = 1.0f, .wind = 0.05f, .kind = KIND_FOLIAGE, .casts = 1 },
     [MAT_BLOSSOM]     = { SRGB(0xfbb1c8), SRGB(0xc9a2dc), .rim = 0.6f, .ink = 1.0f, .wind = 0.06f, .kind = KIND_FOLIAGE, .casts = 1 },
     [MAT_PINE]        = { SRGB(0x2f8a63), SRGB(0x8ea9cf), .rim = 0.4f, .ink = 1.0f, .wind = 0.025f, .casts = 1 },
-    [MAT_ROCK]        = { SRGB(0xb4bccb), SRGB(0xb9b2dd), .hatch = 1.0f, .ink = 1.0f, .casts = 1 },
+    [MAT_ROCK]        = { SRGB(0xb4bccb), SRGB(0xcac3d8), .hatch = 0.45f, .ink = 1.0f, .casts = 1 },
     [MAT_WATER]       = { SRGB(0x52c8ec), SRGB(0xaab9e8), .specular = 0.7f, .shininess = 90.0f, .ink = 1.0f, .kind = KIND_WATER },
     [MAT_WALL]        = { SRGB(0xfff2d9), SRGB(0xb0a8d6), .hatch = 0.5f, .ink = 1.0f, .casts = 1 },
     [MAT_ROOF]        = { SRGB(0xe65a3a), SRGB(0xb898c4), .rim = 0.4f, .hatch = 0.4f, .ink = 1.0f, .casts = 1 },
@@ -258,9 +258,13 @@ typedef struct Batch {
 
 int main(int argc, char **argv)
 {
-    /* meshes that should look cut, not moulded: every face gets its own normal */
+    /* meshes that should look cut, not moulded: every face gets its own normal.
+     * Rocks and boulders are deliberately NOT here: smooth moulded normals
+     * (mu_shape_compute_normals) with the displaced silhouettes give the soft
+     * gradient shading the toon bands are cut from; flat faces made every
+     * facet a hard tone card. */
     static const uint8_t MESH_FLAT[MESH_COUNT] = {
-        [MESH_PEDESTAL] = 1, [MESH_ROCK] = 1, [MESH_BOULDER] = 1, [MESH_ROOF] = 1, [MESH_OCTA] = 1, [MESH_ICOSA] = 1, [MESH_DODECA] = 1,
+        [MESH_PEDESTAL] = 1, [MESH_ROOF] = 1, [MESH_OCTA] = 1, [MESH_ICOSA] = 1, [MESH_DODECA] = 1,
     };
     /* surface of revolution, bottom to top: the island's root, flanks, lip and lawn */
     static const mu_vec2 ISLAND_PROFILE[] = {
@@ -979,10 +983,10 @@ int main(int argc, char **argv)
 
         /* -- composite: ink, bloom, tone, paper ----------------------------------- */
         mu_vec4_make(post.texel, 1.0f / (float)info.width, 1.0f / (float)info.height, 1.0f / (float)info.width, 1.0f / (float)info.height);
-        mu_vec4_make(post.ink, 0.045f, 0.030f, 0.085f, (float)ink_on);
-        mu_vec4_make(post.edges, MU_MAX((float)info.height / 720.0f, 1.0f), 0.045f, 0.16f, 0.06f);
-        mu_vec4_make(post.grade, 1.0f, bloom_on ? 0.55f : 0.0f, 1.08f, 0.42f);
-        mu_vec4_make(post.paper, paper_on ? 0.11f : 0.0f, paper_on ? 1.1f : 0.0f, seconds, 0.5f);
+        mu_vec4_make(post.ink, 0.17f, 0.13f, 0.19f, ink_on ? 0.55f : 0.0f);
+        mu_vec4_make(post.edges, MU_MAX((float)info.height / 720.0f, 1.0f), 0.07f, 0.30f, 0.15f);
+        mu_vec4_make(post.grade, 1.0f, bloom_on ? 0.30f : 0.0f, 0.85f, 0.42f);
+        mu_vec4_make(post.paper, paper_on ? 0.055f : 0.0f, paper_on ? 0.28f : 0.0f, seconds, 0.5f);
         post.color_map = image_sampled_id(g, targets[TARGET_COLOR]);
         post.aux_map   = image_sampled_id(g, targets[TARGET_AUX]);
         post.id_map    = image_sampled_id(g, targets[TARGET_IDS]);

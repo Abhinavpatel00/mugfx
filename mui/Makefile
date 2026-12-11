@@ -19,6 +19,7 @@ INC     := -Iinclude -Isrc \
            -I$(ROOT)/mobile \
            -I$(ROOT)/desktop/external/vulkan/include \
            -I$(ROOT)/mu_lib \
+           -I$(ROOT)/third_party/kb \
            -I$(ROOT)/desktop/external/glfw/include
 
 ifeq ($(MUI_WITH_SHAPING),1)

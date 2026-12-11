@@ -16,6 +16,38 @@
 #define MUI_WITH_SHAPING 1
 #endif
 
+/* kb_text_shape (Unicode segmentation + OpenType shaping, HarfBuzz-like)
+ * plus stb_truetype (glyph rasterization): the lightweight backend used
+ * when FreeType is unavailable (e.g. Android NDK). Both are vendored
+ * single headers under third_party/kb (zlib / public-domain licenses).
+ * kb shapes, stb_truetype rasterizes; mui keeps its own atlas/layout. */
+#ifndef MUI_WITH_KB
+#define MUI_WITH_KB (!MUI_WITH_SHAPING)
+#endif
+
+#if MUI_WITH_KB && !MUI_WITH_SHAPING
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wall"
+#pragma GCC diagnostic ignored "-Wextra"
+#pragma GCC diagnostic ignored "-Wsign-compare"
+#pragma GCC diagnostic ignored "-Wsign-conversion"
+#pragma GCC diagnostic ignored "-Wconversion"
+#pragma GCC diagnostic ignored "-Wshadow"
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#pragma GCC diagnostic ignored "-Wunused-variable"
+#pragma GCC diagnostic ignored "-Wstrict-prototypes"
+#pragma GCC diagnostic ignored "-Wmissing-prototypes"
+#pragma GCC diagnostic ignored "-Wpointer-sign"
+#pragma GCC diagnostic ignored "-Wold-style-definition"
+#pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
+#define STB_TRUETYPE_IMPLEMENTATION
+#include "stb_truetype.h"
+#define KB_TEXT_SHAPE_IMPLEMENTATION
+#include "kb_text_shape.h"
+#pragma GCC diagnostic pop
+#endif
+
 static MuiTextState *T(MuiCtx *ui) { return &ui->text; }
 
 #if MUI_WITH_SHAPING
@@ -165,6 +197,49 @@ MuiFontId mui_font_add(MuiCtx *ui, const void *bytes, size_t len) {
     }
     fprintf(stderr, "mui: font slots exhausted\n");
     return MUI_FONT_NONE;
+#elif MUI_WITH_KB
+    MuiTextState *t = T(ui);
+    for (uint16_t id = 1; id < ui->cfg.max_fonts; ++id) {
+        MuiFontSlot *f = &t->fonts[id];
+        if (f->gen) continue;
+        void *copy = NULL;
+        stbtt_fontinfo *info = NULL;
+        uint32_t upem = 1000;
+        if (bytes && len) {
+            copy = malloc(len);
+            if (!copy) { fprintf(stderr, "mui: font copy\n"); abort(); }
+            memcpy(copy, bytes, len);
+            info = (stbtt_fontinfo *)calloc(1, sizeof *info);
+            if (!info) { fprintf(stderr, "mui: font info\n"); abort(); }
+            int off = stbtt_GetFontOffsetForIndex((const unsigned char *)copy, 0);
+            if (off < 0 || !stbtt_InitFont(info, (const unsigned char *)copy, off)) {
+                fprintf(stderr, "mui: not a font (%zu bytes)\n", len);
+                free(info);
+                free(copy);
+                return MUI_FONT_NONE;
+            }
+            /* true unitsPerEm from the head table (unitsPerEm is NOT
+             * ascent-descent, which ScaleForPixelHeight would give) */
+            {
+                const unsigned char *head = info->data + info->head;
+                upem = ((uint32_t)head[18] << 8) | (uint32_t)head[19];
+            }
+            if (!upem) upem = 1000;
+        }
+        f->face = info;
+        f->bytes = copy;
+        f->len = len;
+        f->units_per_em = (uint16_t)upem;
+        f->has_kerning = 1;
+        f->is_color = 0;
+        f->is_var = 0;
+        f->gen = (t->font_gen_base + (uint32_t)id) * 2 + 1;
+        if (t->font_gen_base + id >= 0x7FFF) t->font_gen_base += 0x8000;
+        if (!t->default_font) t->default_font = id;
+        return id;
+    }
+    fprintf(stderr, "mui: font slots exhausted\n");
+    return MUI_FONT_NONE;
 #else
     (void)bytes; (void)len;
     MuiTextState *t = T(ui);
@@ -212,6 +287,8 @@ void mui_font_remove(MuiCtx *ui, MuiFontId font) {
     mui_text_purge_font(ui, font);
 #if MUI_WITH_SHAPING
     if (f->face) FT_Done_Face((FT_Face)f->face);
+#elif MUI_WITH_KB
+    free(f->face); /* stbtt_fontinfo; its data pointer is f->bytes, freed below */
 #endif
     free((void *)f->bytes);
     memset(f, 0, sizeof *f);
@@ -255,6 +332,35 @@ static void run_evict_one(MuiCtx *ui) {
         free(t->runs[best_i].glyphs);
         memset(&t->runs[best_i], 0, sizeof(MuiShapedRun));
     }
+}
+
+/* Monospace 5x7 fallback shaping (no usable TTF): fixed 0.6em advance. */
+static void shape_face_mono(uint16_t font_id, float size_dp, const char *span,
+                            uint32_t len, MuiShapedRun *run) {
+    float adv = size_dp * 0.6f;
+    float pen = 0;
+    for (uint32_t i = 0; i < len; ++i) {
+        if (run->glyph_count >= run->glyph_cap) break;
+        uint8_t ch = (uint8_t)span[i];
+        MuiShapedGlyph *g = &run->glyphs[run->glyph_count++];
+        if (ch == '\n') {
+            memset(g, 0, sizeof *g);
+            g->x = pen;
+            g->font_id = font_id;
+            pen = 0;
+            continue;
+        }
+        uint32_t cp = (ch >= 0x20 && ch <= 0x7E) ? ch : '?';
+        memset(g, 0, sizeof *g);
+        g->glyph = cp;
+        g->x = pen;
+        g->advance = adv;
+        g->cluster = (uint16_t)i;
+        g->font_id = font_id;
+        g->is_space = (ch == ' ' || ch == '\t') ? 1 : 0;
+        pen += adv;
+    }
+    run->width = pen;
 }
 
 /* shape one font face into a fresh run (Latin: per-char index + kerning) */
@@ -359,36 +465,94 @@ static void shape_face(MuiCtx *ui, uint16_t font_id, MuiFontSlot *f,
         i += adv_bytes;
     }
     run->width = pen;
-#else
-    (void)ui; (void)f;
-    float adv = size_dp * 0.6f;
-    float pen = 0;
-    for (uint32_t i = 0; i < len; ++i) {
-        uint8_t ch = (uint8_t)span[i];
-        MuiShapedGlyph *g = &run->glyphs[run->glyph_count++];
-        if (ch == '\n') {
-            g->glyph = 0; g->x = pen; g->advance = 0;
-            g->cluster = (uint16_t)i; g->font_id = font_id; g->is_space = 0;
-            pen = 0;
-            continue;
+#elif MUI_WITH_KB
+    if (!f->face) {
+        shape_face_mono(font_id, size_dp, span, len, run);
+    } else {
+        MuiFontSlot *sf = f;
+        uint16_t sfid = font_id;
+        if (weight >= 600 && T(ui)->bold_font && font_id == T(ui)->default_font) {
+            MuiFontSlot *bf = font_slot(ui, T(ui)->bold_font);
+            if (bf && bf->face) { sf = bf; sfid = T(ui)->bold_font; }
         }
-        uint32_t cp = (ch >= 0x20 && ch <= 0x7E) ? ch : '?';
-        g->glyph = cp;
-        g->x = pen;
-        g->advance = adv;
-        g->cluster = (uint16_t)i;
-        g->font_id = font_id;
-        g->is_space = (ch == ' ' || ch == '\t') ? 1 : 0;
-        pen += adv;
+        bool shaped = false;
+        kbts_shape_context *ctx = kbts_CreateShapeContext(0, 0);
+        if (ctx) {
+            kbts_font *primary = kbts_ShapePushFontFromMemory(
+                ctx, (void *)sf->bytes, (int)sf->len, 0);
+            if (primary) {
+                primary->UserData = (void *)(uintptr_t)sfid;
+                for (uint8_t fb = 0; fb < T(ui)->fallback_count; ++fb) {
+                    uint16_t fbid = T(ui)->fallback[fb];
+                    MuiFontSlot *f2 = font_slot(ui, fbid);
+                    if (!f2 || !f2->face || f2 == sf) continue;
+                    kbts_font *kbf = kbts_ShapePushFontFromMemory(
+                        ctx, (void *)f2->bytes, (int)f2->len, 0);
+                    if (kbf) kbf->UserData = (void *)(uintptr_t)fbid;
+                }
+                kbts_ShapeBegin(ctx, KBTS_DIRECTION_DONT_KNOW,
+                                KBTS_LANGUAGE_DONT_KNOW);
+                kbts_ShapeUtf8(ctx, span, (int)len,
+                               KBTS_USER_ID_GENERATION_MODE_CODEPOINT_INDEX);
+                kbts_ShapeEnd(ctx);
+                float pen = 0.0f, line_w = 0.0f;
+                kbts_run Run;
+                while (kbts_ShapeRun(ctx, &Run)) {
+                    if (Run.Flags & KBTS_BREAK_FLAG_LINE_HARD) {
+                        if (run->glyph_count < run->glyph_cap) {
+                            MuiShapedGlyph *g = &run->glyphs[run->glyph_count++];
+                            memset(g, 0, sizeof *g);
+                            g->x = pen;
+                            g->font_id = sfid;
+                        }
+                        if (line_w > run->width) run->width = line_w;
+                        pen = 0.0f;
+                        line_w = 0.0f;
+                    }
+                    kbts_glyph *Glyph;
+                    while (kbts_GlyphIteratorNext(&Run.Glyphs, &Glyph)) {
+                        if (run->glyph_count >= run->glyph_cap) break;
+                        uint16_t gfid = sfid;
+                        if (Run.Font && Run.Font->UserData)
+                            gfid = (uint16_t)(uintptr_t)Run.Font->UserData;
+                        MuiFontSlot *gf = font_slot(ui, gfid);
+                        float upem = (gf && gf->units_per_em)
+                                         ? (float)gf->units_per_em : 1000.0f;
+                        float sc = size_dp / upem;
+                        MuiShapedGlyph *g = &run->glyphs[run->glyph_count++];
+                        memset(g, 0, sizeof *g);
+                        g->glyph = Glyph->Id;
+                        g->x = pen;
+                        g->y = 0;
+                        g->advance = (float)Glyph->AdvanceX * sc;
+                        g->cluster = (uint16_t)Glyph->UserIdOrCodepointIndex;
+                        g->font_id = gfid;
+                        g->is_space = (Glyph->Codepoint == ' ' ||
+                                       Glyph->Codepoint == '\t') ? 1 : 0;
+                        pen += g->advance;
+                        if (pen > line_w) line_w = pen;
+                    }
+                }
+                if (line_w > run->width) run->width = line_w;
+                shaped = run->glyph_count > 0;
+            }
+            kbts_DestroyShapeContext(ctx);
+        }
+        if (!shaped) {
+            run->glyph_count = 0;
+            run->width = 0;
+            shape_face_mono(font_id, size_dp, span, len, run);
+        }
     }
-    run->width = pen;
+#else
+    shape_face_mono(font_id, size_dp, span, len, run);
 #endif
 }
 
 static void ensure_default_font(MuiCtx *ui) {
     MuiTextState *t = T(ui);
     if (t->default_font) return;
-#if MUI_WITH_SHAPING
+#if MUI_WITH_SHAPING || MUI_WITH_KB
     static const char *const kPaths[] = {
         "/system/fonts/Roboto-Regular.ttf",
         "/system/fonts/RobotoFlex-Regular.ttf",
@@ -484,6 +648,44 @@ static uint32_t glyph_hash(const MuiGlyphKey *k, uint32_t cap) {
     return h & (cap - 1);
 }
 
+#if !MUI_WITH_SHAPING
+/* Rasterize one 5x7 fallback glyph into an atlas page. False = alloc fail. */
+static bool glyph_blit_5x7(MuiCtx *ui, MuiGlyphLoc *loc, uint32_t gid,
+                           float size_px) {
+    uint16_t gx = 0, gy = 0;
+    uint32_t idx = (gid >= 0x20 && gid <= 0x7E) ? (gid - 0x20) : ('?' - 0x20);
+    uint32_t mult = (uint32_t)(size_px / 8.0f);
+    if (mult < 1) mult = 1;
+    if (mult > 8) mult = 8;
+    loc->w = (uint8_t)(5 * mult);
+    loc->h = (uint8_t)(7 * mult);
+    loc->bearing_x = 0;
+    loc->bearing_y = (int16_t)loc->h;
+    loc->advance = size_px * 0.6f;
+    if (gid != 0x20) {
+        uint32_t page = mui_atlas_alloc(ui, 0, loc->w, loc->h, &gx, &gy);
+        if (page == UINT32_MAX) return false;
+        MuiAtlasPage *pg = &ui->render.pages[page];
+        for (uint32_t y = 0; y < loc->h; ++y) {
+            uint8_t row = kAscii5x7[idx][y / mult];
+            uint8_t *dst = pg->cpu + (size_t)(gy + y) * pg->size + gx;
+            for (uint32_t x = 0; x < loc->w; ++x)
+                dst[x] = (row & (1u << (4 - (x / mult)))) ? 255 : 0;
+        }
+        pg->dirty = 1;
+        loc->page = (uint16_t)page;
+        loc->x = gx; loc->y = gy;
+        loc->u0 = (float)gx / (float)pg->size;
+        loc->v0 = (float)gy / (float)pg->size;
+        loc->u1 = (float)(gx + loc->w) / (float)pg->size;
+        loc->v1 = (float)(gy + loc->h) / (float)pg->size;
+    } else {
+        loc->w = loc->h = 0;
+    }
+    return true;
+}
+#endif
+
 const MuiGlyphLoc *mui_text_glyph(MuiCtx *ui, const MuiShapedRun *run,
                                   uint32_t glyph_index, float size_px) {
     if (!run || glyph_index >= run->glyph_count) return NULL;
@@ -557,36 +759,47 @@ const MuiGlyphLoc *mui_text_glyph(MuiCtx *ui, const MuiShapedRun *run,
         loc.u1 = (float)(gx + loc.w) / (float)pg->size;
         loc.v1 = (float)(gy + loc.h) / (float)pg->size;
     }
-#else
-    uint32_t idx = (gid >= 0x20 && gid <= 0x7E) ? (gid - 0x20) : ('?' - 0x20);
-    uint32_t mult = (uint32_t)(size_px / 8.0f);
-    if (mult < 1) mult = 1;
-    if (mult > 8) mult = 8;
-    loc.w = (uint8_t)(5 * mult);
-    loc.h = (uint8_t)(7 * mult);
-    loc.bearing_x = 0;
-    loc.bearing_y = (int16_t)loc.h;
-    loc.advance = size_px * 0.6f;
-    if (gid != 0x20) {
-        uint32_t page = mui_atlas_alloc(ui, 0, loc.w, loc.h, &gx, &gy);
-        if (page == UINT32_MAX) return NULL;
-        MuiAtlasPage *pg = &ui->render.pages[page];
-        for (uint32_t y = 0; y < loc.h; ++y) {
-            uint8_t row = kAscii5x7[idx][y / mult];
-            uint8_t *dst = pg->cpu + (size_t)(gy + y) * pg->size + gx;
-            for (uint32_t x = 0; x < loc.w; ++x)
-                dst[x] = (row & (1u << (4 - (x / mult)))) ? 255 : 0;
+#elif MUI_WITH_KB
+    if (f->face) {
+        /* stb_truetype rasterization (antialiased grayscale) */
+        stbtt_fontinfo *info = (stbtt_fontinfo *)f->face;
+        float px = size_px < 1 ? 1 : size_px;
+        float upem = f->units_per_em ? (float)f->units_per_em : 1000.0f;
+        float scale = px / upem;
+        int gw = 0, gh = 0, xoff = 0, yoff = 0;
+        unsigned char *bmp = stbtt_GetGlyphBitmap(info, scale, scale,
+                                                  (int)gid, &gw, &gh,
+                                                  &xoff, &yoff);
+        int adv = 0, lsb = 0;
+        stbtt_GetGlyphHMetrics(info, (int)gid, &adv, &lsb);
+        loc.advance = (float)adv * scale;
+        loc.bearing_x = (int16_t)xoff;
+        loc.bearing_y = (int16_t)(-yoff);
+        if (bmp && gw > 0 && gh > 0) {
+            if (gw > 255 || gh > 255) { free(bmp); return NULL; }
+            loc.w = (uint8_t)gw;
+            loc.h = (uint8_t)gh;
+            uint32_t page = mui_atlas_alloc(ui, 0, loc.w, loc.h, &gx, &gy);
+            if (page == UINT32_MAX) { free(bmp); return NULL; }
+            MuiAtlasPage *pg = &ui->render.pages[page];
+            for (uint32_t y = 0; y < loc.h; ++y) {
+                memcpy(pg->cpu + (size_t)(gy + y) * pg->size + gx,
+                       bmp + (size_t)y * (size_t)gw, loc.w);
+            }
+            pg->dirty = 1;
+            loc.page = (uint16_t)page;
+            loc.x = gx; loc.y = gy;
+            loc.u0 = (float)gx / (float)pg->size;
+            loc.v0 = (float)gy / (float)pg->size;
+            loc.u1 = (float)(gx + loc.w) / (float)pg->size;
+            loc.v1 = (float)(gy + loc.h) / (float)pg->size;
         }
-        pg->dirty = 1;
-        loc.page = (uint16_t)page;
-        loc.x = gx; loc.y = gy;
-        loc.u0 = (float)gx / (float)pg->size;
-        loc.v0 = (float)gy / (float)pg->size;
-        loc.u1 = (float)(gx + loc.w) / (float)pg->size;
-        loc.v1 = (float)(gy + loc.h) / (float)pg->size;
+        if (bmp) free(bmp);
     } else {
-        loc.w = loc.h = 0;
+        if (!glyph_blit_5x7(ui, &loc, gid, size_px)) return NULL;
     }
+#else
+    if (!glyph_blit_5x7(ui, &loc, gid, size_px)) return NULL;
 #endif
 
     uint32_t slot_i = glyph_hash(&key, cap);

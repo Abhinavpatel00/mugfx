@@ -431,14 +431,33 @@ static bool image_in_list(const Image *imgs, uint32_t n, Image img) {
 
 static GpuRenderPassAttach present_attach(Image target, bool keep,
                                           float r, float g, float b, float a) {
+    /* The frame target enters in COLOR_ATTACHMENT_OPTIMAL (see
+     * mui_target_barrier, which transitions PRESENT_SRC_KHR images left by
+     * a preceding frame-graph pass). Ending in COLOR is fine: frame_end
+     * transitions the swapchain image to PRESENT_SRC_KHR. Loading directly
+     * from PRESENT_SRC_KHR discards contents on some tile drivers. */
     return (GpuRenderPassAttach){
         .image = SUB(target),
         .load = keep ? LOAD_KEEP : LOAD_CLEAR,
         .store = STORE_KEEP,
-        .initial_layout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-        .final_layout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+        .initial_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        .final_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
         .clear = { r, g, b, a },
     };
+}
+
+/* If the tracked target layout is PRESENT_SRC_KHR (left there by a previous
+ * fg_execute composite), transition it to COLOR_ATTACHMENT_OPTIMAL with an
+ * explicit barrier so LOAD_KEEP actually preserves the frame contents. */
+static void mui_target_barrier(Gpu *gpu, GpuGraphicsPass *gp, Image target) {
+    if (layout_of(gpu, target) != VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) return;
+    if (gp->img_barrier_count >= MAX_IMAGE_USES) return;
+    gp->img_barriers[gp->img_barrier_count++] = gpu_img_barrier(
+        target, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0,
+        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+        VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+    mark_color(gpu, target);
 }
 
 void mui_render_pass(MuiCtx *ui, Gpu *gpu) {
@@ -493,6 +512,7 @@ void mui_render_pass(MuiCtx *ui, Gpu *gpu) {
             .color_count = 1,
             .colors      = { present_attach(target, keep, cr, cg, cb, ca) },
         };
+        mui_target_barrier(gpu, &pd, target);
         Pass *p = gpu_pass_graphics(cmd, &pd);
         if (p) pass_end(p);
         (void)gpu_cmd_end_and_submit(gpu, cmd);
@@ -736,6 +756,7 @@ void mui_render_pass(MuiCtx *ui, Gpu *gpu) {
             },
             .buf_barrier_count = 1,
         };
+        mui_target_barrier(gpu, &pd, target);
 
         /* Always declare white_img first (+ composite blur texture when active). */
         Image used[MAX_IMAGE_USES];

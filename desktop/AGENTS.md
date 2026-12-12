@@ -45,3 +45,11 @@ to write and harder to reason about. Setup code should be straight lines.
 - The test: if deleting the check changes nothing unless there is a bug or a
   broken install, delete it or make it an assert.
 
+## 3. Name the value, not the number
+
+A bare literal hides the decision it encodes. Name tunables, thresholds,
+capacities, masks and palette channels. `static const` is the default; use a
+macro only where C needs a preprocessor token or a multi-token literal. The
+full rule, including when a local literal is genuinely clearer, is in
+[`../mu_lib/AGENTS.md` §12.13](../mu_lib/AGENTS.md).
+

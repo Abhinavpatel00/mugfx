@@ -569,7 +569,8 @@ static void ensure_default_font(MuiCtx *ui) {
     }
     if (t->default_font && !t->bold_font) {
         static const char *const kBoldPaths[] = {
-            "/system/fonts/DroidSans-Bold.ttf",
+            "/system/fonts/Roboto-Bold.ttf",
+        "/system/fonts/DroidSans-Bold.ttf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
             "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
             "/usr/share/fonts/noto/NotoSans-Bold.ttf",

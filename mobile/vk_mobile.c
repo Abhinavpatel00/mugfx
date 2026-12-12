@@ -74,7 +74,8 @@ static void host_arena_reset_to(HostArena *arena, size_t mark) {
 #define FB_CACHE_CAP 64u
 #define PASS_IMG_CACHE_CAP 128u
 #define PASS_SAMP_CACHE_CAP 64u
-#define PROFILE_QUERIES (2u + 2u * MAX_PROFILE_SCOPES)
+#define PROFILE_QUERIES (2u + 2u * MAX_PROFILE_SCOPES + 2u * MAX_PASS_PROFILE_STATS)
+#define PROFILE_PASS_BASE (2u + 2u * MAX_PROFILE_SCOPES)
 
 typedef struct ViewCacheKey {
     uint32_t img_index, img_gen;
@@ -401,6 +402,8 @@ struct Gpu {
     uint32_t profile_stack[MAX_PROFILE_SCOPES];
     uint64_t profile_start[MAX_PROFILE_SCOPES], frame_start, profile_started;
     char profile_names[MAX_PROFILE_SCOPES][128];
+    uint32_t pass_profile_count;
+    char pass_profile_names[MAX_PASS_PROFILE_STATS][64];
     uint64_t next_frame_id;
     bool standalone_query_ready, completed_profile_valid;
     GpuProfileResult completed_profile;
@@ -1221,6 +1224,14 @@ static void retire_frame(Gpu *g, FrameSlot *frame) {
                 profile->scopes[i].gpu_ms = (float)(((values[1] - values[0]) & mask) * g->properties.limits.timestampPeriod / 1000000.0);
                 profile->scopes[i].gpu_valid = true;
             } else if (result != VK_NOT_READY) fail(g, "scope timestamp read failed");
+        }
+        for (uint32_t i = 0; i < profile->pass_count; ++i) {
+            result = vkGetQueryPoolResults(g->device, g->timestamp_pool, base + PROFILE_PASS_BASE + 2u * i,
+                                           2, sizeof values, values, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+            if (result == VK_SUCCESS) {
+                profile->passes[i].gpu_ms = (float)(((values[1] - values[0]) & mask) * g->properties.limits.timestampPeriod / 1000000.0);
+                profile->passes[i].gpu_valid = true;
+            } else if (result != VK_NOT_READY) fail(g, "pass timestamp read failed");
         }
         if (!g->completed_profile_valid || profile->frame_id > g->completed_profile.frame_id) {
             g->completed_profile = *profile;
@@ -4900,12 +4911,18 @@ static void display_timing_poll(Gpu *g) {
     while ((res == VK_SUCCESS || res == VK_INCOMPLETE) && cnt > 0u) {
         for (uint32_t i = 0; i < cnt; ++i) {
             const VkPastPresentationTimingGOOGLE *e = &entries[i];
-            g->last_actual_present_ns = e->actualPresentTime;
-            g->last_present_margin_ms = (float)((double)e->presentMargin / 1000000.0);
-            if (e->earliestPresentTime > 0u && g->refresh_duration_ns > 0u &&
-                e->actualPresentTime > e->earliestPresentTime + (g->refresh_duration_ns >> 1u)) {
+            /* A dropped vsync is a gap of more than 1.5 refresh periods between
+               two consecutive actualPresentTime stamps. Comparing against
+               earliestPresentTime instead counts normal queue depth as a miss:
+               it fired on ~every frame while the app was locked at 60 Hz. */
+            if (g->last_actual_present_ns && g->refresh_duration_ns > 0u &&
+                e->actualPresentTime > g->last_actual_present_ns &&
+                e->actualPresentTime - g->last_actual_present_ns > (g->refresh_duration_ns * 3u) / 2u) {
                 ++g->present_misses;
             }
+            g->last_actual_present_ns = e->actualPresentTime;
+            if (e->presentMargin != UINT64_MAX)
+                g->last_present_margin_ms = (float)((double)e->presentMargin / 1000000.0);
         }
         if (res != VK_INCOMPLETE) break;
         cnt = 16u;
@@ -5172,6 +5189,7 @@ bool frame_begin(Gpu *g) {
     g->stats.present_misses = g->present_misses;
     g->profile_depth = 0; g->frame_start = mu_time_now(); g->frame_active = true;
     g->standalone_query_ready = false; g->profile_started = 0;
+    g->pass_profile_count = 0;
     if (g->async_frames) {
         FrameSlot *frame = &g->frames[g->frame_slot];
         frame->profile_started = frame->profile_closed = frame->profile_cpu_closed = 0;
@@ -5282,6 +5300,12 @@ void frame_end(Gpu *g) {
                 profile->scopes[i].cpu_ms = g->stats.scopes[i].cpu_ms;
                 profile->scopes[i].cpu_valid = (frame->profile_cpu_closed & (UINT64_C(1) << i)) != 0;
             }
+            profile->pass_count = g->pass_profile_count;
+            g->stats.pass_count  = g->pass_profile_count;
+            for (uint32_t i = 0; i < g->pass_profile_count; ++i) {
+                snprintf(profile->passes[i].name, sizeof profile->passes[i].name, "%s", g->pass_profile_names[i]);
+                snprintf(g->stats.passes[i].name, sizeof g->stats.passes[i].name, "%s", g->pass_profile_names[i]);
+            }
             frame->profile_pending = true;
         }
         if (g->profile_depth) { fail(g, "unclosed profile scope"); g->profile_depth = 0; }
@@ -5315,6 +5339,17 @@ void frame_end(Gpu *g) {
             uint64_t mask = g->timestamp_bits >= 64 ? UINT64_MAX : (UINT64_C(1) << g->timestamp_bits) - 1;
             g->stats.frame_gpu_ms = (float)(((values[1] - values[0]) & mask) * g->properties.limits.timestampPeriod / 1000000.0);
             g->stats.frame_gpu_valid = true;
+        }
+        g->stats.pass_count = g->pass_profile_count;
+        for (uint32_t i = 0; i < g->pass_profile_count; ++i) {
+            snprintf(g->stats.passes[i].name, sizeof g->stats.passes[i].name, "%s", g->pass_profile_names[i]);
+            if (vkGetQueryPoolResults(g->device, g->timestamp_pool, PROFILE_PASS_BASE + 2u * i, 2,
+                                      sizeof values, values, sizeof(uint64_t),
+                                      VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
+                uint64_t mask = g->timestamp_bits >= 64 ? UINT64_MAX : (UINT64_C(1) << g->timestamp_bits) - 1;
+                g->stats.passes[i].gpu_ms = (float)(((values[1] - values[0]) & mask) * g->properties.limits.timestampPeriod / 1000000.0);
+                g->stats.passes[i].gpu_valid = true;
+            }
         }
     }
     if (g->profile_depth) { fail(g, "unclosed profile scope"); g->profile_depth = 0; }
@@ -6479,6 +6514,27 @@ struct GpuCmd {
     Pass scratch_pass;
     bool failed;
 };
+
+uint32_t gpu_pass_profile_begin(Gpu *g, GpuCmd *cmd, const char *name) {
+    if (!g || !cmd || !g->timestamp_pool) return UINT32_MAX;
+    uint32_t index = g->pass_profile_count;
+    if (index >= MAX_PASS_PROFILE_STATS) return UINT32_MAX;
+    g->pass_profile_count = index + 1u;
+    snprintf(g->pass_profile_names[index], sizeof g->pass_profile_names[index], "%s",
+             name && *name ? name : "pass");
+    uint32_t base = (g->async_frames && g->frame_active) ? (g->frame_slot + 1u) * PROFILE_QUERIES : 0u;
+    vkCmdWriteTimestamp(cmd->command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, g->timestamp_pool,
+                        base + PROFILE_PASS_BASE + 2u * index);
+    return index;
+}
+
+void gpu_pass_profile_end(Gpu *g, GpuCmd *cmd, uint32_t pass_index) {
+    if (!g || !cmd || !g->timestamp_pool || pass_index >= MAX_PASS_PROFILE_STATS) return;
+    uint32_t base = (g->async_frames && g->frame_active) ? (g->frame_slot + 1u) * PROFILE_QUERIES : 0u;
+    vkCmdWriteTimestamp(cmd->command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, g->timestamp_pool,
+                        base + PROFILE_PASS_BASE + 2u * pass_index + 1u);
+}
+
 /* Placeholder event storage lives in mobile Gpu struct tail via extensions below */
 
 VkImage gpu_raw_image(const Gpu *g, Image img) {

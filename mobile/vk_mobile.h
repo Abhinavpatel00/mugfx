@@ -99,6 +99,7 @@
 #define MAX_IMAGE_USES        16
 #define MAX_BUFFER_USES       16
 #define MAX_PROFILE_SCOPES    64
+#define MAX_PASS_PROFILE_STATS 16
 #define MAX_SPLIT_PASS_STATS   8
 
 // API budget; Vulkan guarantees at least 128 bytes of push constants.
@@ -1551,12 +1552,24 @@ typedef struct GpuProfileScope {
     float gpu_ms, cpu_ms;
     bool gpu_valid, cpu_valid;
 } GpuProfileScope;
+
+// One executed frame-graph pass. fg_mobile writes the begin/end GPU timestamps
+// into the real draw command buffer, so these numbers are on-GPU pass costs,
+// not host-side recording gaps (profile_begin/profile_end).
+typedef struct PassProfileScope {
+    char name[64];
+    float gpu_ms;
+    bool gpu_valid;
+} PassProfileScope;
+
 typedef struct GpuProfileResult {
     uint64_t frame_id;
     float frame_gpu_ms, frame_cpu_ms;
     bool frame_gpu_valid;
     uint32_t scope_count;
     GpuProfileScope scopes[MAX_PROFILE_SCOPES];
+    uint32_t pass_count;
+    PassProfileScope passes[MAX_PASS_PROFILE_STATS];
 } GpuProfileResult;
 
 // Details for one successfully submitted pass that was split. Attachment
@@ -1638,6 +1651,10 @@ typedef struct FrameStats {
 
     ProfileScope scopes[MAX_PROFILE_SCOPES];
     uint32_t scope_count;
+    // Pass names are valid synchronously; async GPU timings arrive through
+    // gpu_profile_result()->passes. gpu_valid is false until then.
+    uint32_t pass_count;
+    PassProfileScope passes[MAX_PASS_PROFILE_STATS];
 } FrameStats;
 
 // Scopes nest and must close before frame_begin/frame_end. Outside an async
@@ -1645,6 +1662,12 @@ typedef struct FrameStats {
 // timings are pending in frame_stats and appear in gpu_profile_result later.
 void profile_begin(Gpu *g, const char *name);
 void profile_end(Gpu *g);
+
+// Frame-graph pass timing. fg_mobile calls these around every executed pass on
+// the real GpuCmd, so the timestamps bracket GPU draw execution. Returns a
+// pass index, or UINT32_MAX when timestamps are unavailable.
+uint32_t gpu_pass_profile_begin(Gpu *g, GpuCmd *cmd, const char *name);
+void     gpu_pass_profile_end(Gpu *g, GpuCmd *cmd, uint32_t pass_index);
 
 // Push constants match exact struct size <= MAX_PUSH_CONSTANTS (128B on mobile)
 #define PUSH(name, BODY)                                            \

@@ -64,6 +64,10 @@ typedef struct MuiColor {
 #define MUI_RGBA(r, g, b, a) ((MuiColor){(uint8_t)(r), (uint8_t)(g), (uint8_t)(b), (uint8_t)(a)})
 #define MUI_RGB(r, g, b)     MUI_RGBA(r, g, b, 255)
 
+/* OKLab (L in 0..1, a/b roughly -0.4..0.4) -> sRGB MuiColor (alpha 255).
+ * Perceptually uniform color definition; out-of-gamut channels clamp. */
+MuiColor mui_color_oklab(float L, float a, float b);
+
 /* ---------------------------------------------------------------- enums --- */
 
 typedef enum MuiDir {

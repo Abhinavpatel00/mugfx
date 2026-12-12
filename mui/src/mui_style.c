@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 /* ------------------------------------------------------------ colors --- */
 
@@ -26,6 +27,28 @@ static MuiColor mix(MuiColor a, MuiColor b, float t) {
 
 static MuiColor darken(MuiColor c, float t) {
     return mix(c, MUI_RGBA(0, 0, 0, c.a), t);
+}
+
+/* OKLab -> linear sRGB (Ottosson matrices) -> gamma-encoded u8. */
+MuiColor mui_color_oklab(float L, float a, float b) {
+    float l = L + 0.3963377774f * a + 0.2158037573f * b;
+    float m = L - 0.1055613458f * a - 0.0638541728f * b;
+    float s = L - 0.0894841775f * a - 1.2914855480f * b;
+    l *= l * l; m *= m * m; s *= s * s;
+    float ch[3] = {
+        +4.0767416621f * l - 3.3077115913f * m + 0.2309699292f * s,
+        -1.2684380046f * l + 2.6097574011f * m - 0.3413193965f * s,
+        -0.0041960863f * l - 0.7034186147f * m + 1.7076147010f * s,
+    };
+    uint8_t out[3];
+    for (int i = 0; i < 3; i++) {
+        float c = ch[i];
+        if (c < 0.0f) c = 0.0f;
+        if (c > 1.0f) c = 1.0f;
+        c = c <= 0.0031308f ? 12.92f * c : 1.055f * powf(c, 1.0f / 2.4f) - 0.055f;
+        out[i] = (uint8_t)(c * 255.0f + 0.5f);
+    }
+    return MUI_RGBA(out[0], out[1], out[2], 255);
 }
 
 static MuiColor alpha(MuiColor c, uint8_t a) {

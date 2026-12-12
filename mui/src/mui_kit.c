@@ -69,6 +69,7 @@ void mui_load_system_fonts(MuiCtx *ui, uint16_t *out_mono) {
     }
 
     static const char *const kBold[] = {
+        "/system/fonts/Roboto-Bold.ttf",
         "/system/fonts/SourceSansPro-Bold.ttf",
         "/system/fonts/DroidSans-Bold.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",

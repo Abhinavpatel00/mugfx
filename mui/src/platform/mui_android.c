@@ -20,6 +20,7 @@
 #include <android/looper.h>
 #include <android/native_activity.h>
 #include <android/configuration.h>
+#include <vulkan/vulkan_core.h>
 #include <vulkan/vulkan_android.h>
 
 #include <jni.h>

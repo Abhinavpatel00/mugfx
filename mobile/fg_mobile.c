@@ -1849,6 +1849,7 @@ bool fg_execute(Fg *fg, FgStats *out_stats) {
 
         if (cg->kind == PASS_GRAPHICS) {
             const FgPassDesc *first_d = &fg->passes[cg->pass_indices[0]].desc;
+            uint32_t prof = gpu_pass_profile_begin(fg->gpu, cmd, cg->name);
             GpuGraphicsPass gp = {
                 .name = cg->name, .pipe = first_d->pipe, .state = first_d->state,
                 .width = cg->width, .height = cg->height,
@@ -1879,15 +1880,18 @@ bool fg_execute(Fg *fg, FgStats *out_stats) {
                 if (sd->record) sd->record(rp, sd->user);
             }
             pass_end(rp);
+            gpu_pass_profile_end(fg->gpu, cmd, prof);
         } else {
             const FgPassNode *pn = &fg->passes[cg->pass_indices[0]];
             const FgPassDesc *sd = &pn->desc;
+            uint32_t prof = gpu_pass_profile_begin(fg->gpu, cmd, cg->name);
             rp = gpu_pass_compute(cmd, &(GpuComputePass){ .name = cg->name, .pipe = cg->compute_pipe });
             if (!rp) return false;
             if (pn->stream_bytes)
                 pass_replay_stream(rp, fg->cmd_bytes + pn->stream_offset, pn->stream_bytes);
             if (sd->record) sd->record(rp, sd->user);
             pass_end(rp);
+            gpu_pass_profile_end(fg->gpu, cmd, prof);
         }
     }
 

@@ -1,0 +1,19 @@
+# desktop/kilnvale — .agent-map
+
+Pure-C99 simulation (zero Vulkan/GLFW, zero hot-loop alloc) + shot gate + Slang shader sources.
+
+| File | Purpose |
+|---|---|
+| `mood.h/.c` | OKLab time-of-day (5 keys) + weather (6 states) + anti-haze contract |
+| `body.h/.c` | SoA deformable-body physics (3x3 det(D)=1 tensor, quat, 2 substeps, slopes, adhesion, gaps, squish) |
+| `world.h/.c` | 120x120 m valley heightfield (128x128), 30x30 vitality grid, plant/seed loop, natural weather clock |
+| `slime.h/.c` | SoA 256-creature pool, 3 distance tiers (near/mid/far), FSM, personality biases, rule-based Trust |
+| `quest.h/.c` | 6-state family reunion machine + 3 trait-gated world gates + village tier upgrade |
+| `pedia.h/.c` | Observation-granted species/creature/region knowledge bitsets |
+| `save.h/.c` | Versioned chunked save/load over `mu_save.h` (named creatures only + v1->v2 upgrade chain) |
+| `app.h/.c` | Single `AppState` game root, fixed 60 Hz accumulator (4-step clamp), digest->seed loop |
+| `tools/shot_stats.h/.c` | §4.6a offline shot-gate verifier (p5 darks, fog collapse, local contrast) |
+| `shaders/*.slang` | Slang source architecture (cull, cluster, jelly, sky/rain, TAA/OKLab post) — source-only until `slangc` is available |
+| `test_stage1.c` | Physics, mood anti-haze, ceiling adhesion, slope roll, gap squeeze, replay tests |
+| `test_sim.c` | World, seed loop, 60-creature 10-min soak, trust/decay, quest/gates, pedia, save/CRC/upgrade, shot_stats tests |
+| `Makefile` | `test`, `test-c99`, `test-ubsan`, `shot-stats`, `clean` |
